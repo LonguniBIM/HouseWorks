@@ -25,6 +25,7 @@ export interface DashboardCohortMetrics {
   acceptedIncomplete: number;
   closedWithoutSubmission: number;
   pendingCount: number;
+  unresolvedCount: number;
   completionRate: Rational | null;
   completionRateDisplay: string;
   onTimeFirstAttemptRate: Rational | null;
@@ -47,6 +48,7 @@ export function computeDashboardMetrics(
   let acceptedIncomplete = 0;
   let closedWithoutSubmission = 0;
   let pendingCount = 0;
+  let unresolvedCount = 0;
   let onTimeFirstAttemptFullApprovals = 0;
   let awardedPointsMicro = 0n;
 
@@ -76,8 +78,11 @@ export function computeDashboardMetrics(
       }
     } else if (occ.finalOutcome === "ACCEPTED_INCOMPLETE") {
       acceptedIncomplete += 1;
-    } else if (occ.finalOutcome === "UNFINALIZED" && occ.hasAcceptedInitialSubmission) {
-      pendingCount += 1;
+    } else if (occ.finalOutcome === "UNFINALIZED") {
+      unresolvedCount += 1;
+      if (occ.hasAcceptedInitialSubmission) {
+        pendingCount += 1;
+      }
     }
 
     if (occ.finalOutcome !== "UNFINALIZED" && occ.finalAwardMicro !== null) {
@@ -101,6 +106,7 @@ export function computeDashboardMetrics(
     acceptedIncomplete,
     closedWithoutSubmission,
     pendingCount,
+    unresolvedCount,
     completionRate,
     completionRateDisplay: formatRatePercent(completionRate),
     onTimeFirstAttemptRate,

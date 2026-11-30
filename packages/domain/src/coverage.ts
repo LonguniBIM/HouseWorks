@@ -124,12 +124,13 @@ export function evaluateCommonCoverage(params: {
     if (entry.startIdx > fromIdx) {
       breakpointSet.add(entry.startIdx);
     }
-    const afterEnd = entry.endIdx + 1;
+    const effectiveEndIdx = entry.rule.kind === "ONE_OFF" ? entry.startIdx : entry.endIdx;
+    const afterEnd = effectiveEndIdx + 1;
     if (afterEnd > fromIdx) {
       breakpointSet.add(afterEnd);
     }
-    if (entry.endIdx > maxEndIdx) {
-      maxEndIdx = entry.endIdx;
+    if (effectiveEndIdx > maxEndIdx) {
+      maxEndIdx = effectiveEndIdx;
     }
   }
   if (parsedRules.length === 0) {

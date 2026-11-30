@@ -92,6 +92,38 @@ describe("SPK-05 Household IANA DST calendar & strict < cutoffs (ED-01, ED-02, A
       completionMs: dayCloseMs,
     });
     expect(exactDayClose.isWithinExecutionDay).toBe(false);
+
+    // Duration limit (s + d < h) governs timely boundary when duration expires before deadline
+    const earlyDurStart = Date.UTC(2026, 8, 15, 21, 0, 0); // 17:00 EDT
+    const earlyDurMs = 15 * 60_000; // s + d = 17:15 EDT < deadline 18:00 EDT
+    const durCutoff = evaluateAttemptTiming({
+      startMs: earlyDurStart,
+      durationMs: earlyDurMs,
+      deadlineMs,
+      dayCloseMs,
+      completionMs: earlyDurStart + earlyDurMs,
+    });
+    expect(durCutoff.effectiveOnTimeCutoffMs).toBe(earlyDurStart + earlyDurMs);
+    expect(durCutoff.isTimely).toBe(false);
+    expect(
+      evaluateAttemptTiming({
+        startMs: earlyDurStart,
+        durationMs: earlyDurMs,
+        deadlineMs,
+        dayCloseMs,
+        completionMs: earlyDurStart + earlyDurMs - 1,
+      }).isTimely,
+    ).toBe(true);
+
+    expect(() =>
+      evaluateAttemptTiming({
+        startMs,
+        durationMs: Number.NaN,
+        deadlineMs,
+        dayCloseMs,
+        completionMs: startMs,
+      }),
+    ).toThrow(/finite numbers/);
   });
 });
 
@@ -373,6 +405,50 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
       ["2027-01-01", "NONQUALIFYING_CLOSED"],
       ["2027-01-02", "OPEN"],
     ]);
+
+    // P1-F1: Accepted UNFINISHED WORK_CORRECTION redo removes original PROVISIONAL status (proven break)
+    const unfinishedRedoStreak = computeCommonStreak({
+      participationStartDate: "2026-09-01",
+      todayLocalDate: "2026-09-03",
+      occurrences: [
+        {
+          occurrenceId: "wc-unfinished",
+          category: "COMMON",
+          originalExecutionDate: "2026-09-01",
+          acceptedOriginalCompletionDate: "2026-09-01",
+          acceptedOriginalClaim: "FULL",
+          redoPurpose: "WORK_CORRECTION",
+          acceptedRedoCompletionDate: "2026-09-02",
+          acceptedRedoClaim: "UNFINISHED",
+          isUnresolved: true,
+          finalOutcome: "UNFINALIZED",
+        },
+      ],
+    });
+    expect(unfinishedRedoStreak.days[0]?.state).toBe("NONQUALIFYING_CLOSED");
+    expect(unfinishedRedoStreak.provisionalBridge.hasPendingBridge).toBe(false);
+
+    // Contradictory APPROVED_FULL + EVIDENCE_ONLY + UNFINISHED redo fails closed
+    expect(() =>
+      computeCommonStreak({
+        participationStartDate: "2026-09-01",
+        todayLocalDate: "2026-09-03",
+        occurrences: [
+          {
+            occurrenceId: "bad-eo",
+            category: "COMMON",
+            originalExecutionDate: "2026-09-01",
+            acceptedOriginalCompletionDate: "2026-09-01",
+            acceptedOriginalClaim: "FULL",
+            redoPurpose: "EVIDENCE_ONLY",
+            acceptedRedoCompletionDate: "2026-09-02",
+            acceptedRedoClaim: "UNFINISHED",
+            isUnresolved: false,
+            finalOutcome: "APPROVED_FULL",
+          },
+        ],
+      }),
+    ).toThrow(/UNFINISHED redo claim/);
   });
 
   it("attributes WORK_CORRECTION vs EVIDENCE_ONLY redo to the exact single day (A16, AC-094, AC-095)", () => {
@@ -486,6 +562,32 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
     expect(reportOneOff.horizonStatuses[4]?.coveredByOneOff).toBe(true);
     expect(reportOneOff.nextKnownGapDate).toBe("2026-09-06"); // Sunday uncovered
 
+    // ONE_OFF with wider validityEndDate still detects missing recurring Sunday 7 days later (P1-F2)
+    const wideOneOffReport = evaluateCommonCoverage({
+      childProfileId: "child-synth-10yo",
+      fromLocalDate: "2026-09-01",
+      schedules: [
+        {
+          scheduleId: "mon-sat",
+          childProfileId: "child-synth-10yo",
+          category: "COMMON",
+          kind: "WEEKLY",
+          weekdays: [1, 2, 3, 4, 5, 6],
+          validityStartDate: "2026-09-01",
+          validityEndDate: "2026-12-31",
+        },
+        {
+          scheduleId: "wide-one-off-sun",
+          childProfileId: "child-synth-10yo",
+          category: "COMMON",
+          kind: "ONE_OFF",
+          validityStartDate: "2026-09-06",
+          validityEndDate: "2026-09-30",
+        },
+      ],
+    });
+    expect(wideOneOffReport.nextKnownGapDate).toBe("2026-09-13");
+
     // SI-03: >730 day expiry still detected
     const longReport = evaluateCommonCoverage({
       childProfileId: "child-synth-6yo",
@@ -572,6 +674,7 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
     expect(metrics.acceptedIncomplete).toBe(1);
     expect(metrics.closedWithoutSubmission).toBe(1);
     expect(metrics.pendingCount).toBe(1);
+    expect(metrics.unresolvedCount).toBe(2);
     expect(metrics.completionRate).toEqual({ num: 1n, den: 4n });
     expect(metrics.completionRateDisplay).toBe("25.00%");
     expect(metrics.awardedPointsMicro).toBe(30n * MICRO_SCALE);

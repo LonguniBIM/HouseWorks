@@ -251,6 +251,15 @@ export interface AttemptTimingEvaluation {
  * - Executable submission iff c < x; equality at day close is rejected.
  */
 export function evaluateAttemptTiming(input: AttemptTimingInput): AttemptTimingEvaluation {
+  if (
+    !Number.isFinite(input.startMs) ||
+    !Number.isFinite(input.durationMs) ||
+    !Number.isFinite(input.deadlineMs) ||
+    !Number.isFinite(input.dayCloseMs) ||
+    !Number.isFinite(input.completionMs)
+  ) {
+    throw new Error("All attempt timing timestamps and durationMs must be finite numbers");
+  }
   if (input.durationMs <= 0) {
     throw new Error("durationMs must be positive");
   }

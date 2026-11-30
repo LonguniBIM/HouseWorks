@@ -57,6 +57,11 @@ export function resolveStreakAttributionDate(fact: StreakOccurrenceFact): LocalD
   }
 
   if (fact.redoPurpose === "EVIDENCE_ONLY") {
+    if (fact.acceptedRedoClaim === "UNFINISHED") {
+      throw new Error(
+        `Inconsistent occurrence ${fact.occurrenceId}: APPROVED_FULL EVIDENCE_ONLY redo cannot have UNFINISHED redo claim`,
+      );
+    }
     if (fact.acceptedOriginalClaim !== "FULL" || !fact.acceptedOriginalCompletionDate) {
       throw new Error(
         `Occurrence ${fact.occurrenceId} EVIDENCE_ONLY redo requires accepted FULL original submission`,
@@ -119,9 +124,13 @@ function getProvisionalCandidate(fact: StreakOccurrenceFact): ProvisionalResolut
     if (fact.acceptedRedoClaim === "FULL" && fact.acceptedRedoCompletionDate) {
       return { provisionalDate: fact.acceptedRedoCompletionDate, unresolvedWorkCorrection: null };
     }
+    if (fact.acceptedRedoClaim === "UNFINISHED") {
+      // Accepted UNFINISHED redo replaces review basis and can never earn APPROVED_FULL (Spec §7, ED-13)
+      return { provisionalDate: null, unresolvedWorkCorrection: null };
+    }
     // ED-13: An unresolved later one-off WORK_CORRECTION redo must NEVER provisionally promise both dates.
     // Surface the unresolved original-vs-redo attribution separately while attributing at most one date
-    // (the already-accepted original FULL completion date, if any).
+    // (the already-accepted original FULL completion date, if any, when no redo submission exists yet).
     const origDate =
       fact.acceptedOriginalClaim === "FULL" ? fact.acceptedOriginalCompletionDate : null;
     const pendingRedoDate = fact.pendingWorkCorrectionRedoDate ?? null;
@@ -140,6 +149,9 @@ function getProvisionalCandidate(fact: StreakOccurrenceFact): ProvisionalResolut
   }
 
   if (fact.redoPurpose === "EVIDENCE_ONLY") {
+    if (fact.acceptedRedoClaim === "UNFINISHED") {
+      return { provisionalDate: null, unresolvedWorkCorrection: null };
+    }
     if (fact.acceptedOriginalClaim === "FULL" && fact.acceptedOriginalCompletionDate) {
       return { provisionalDate: fact.acceptedOriginalCompletionDate, unresolvedWorkCorrection: null };
     }
