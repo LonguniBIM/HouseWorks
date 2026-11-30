@@ -1,4 +1,7 @@
 import { SystemClock, type Clock } from "@houseworks/domain";
+import type { SessionManager } from "./auth/session.js";
+import { handleEvidenceRead, type AuditLogger } from "./evidence/gateway.js";
+import type { EvidenceLifecycleStore } from "./retention/contracts.js";
 
 export interface HealthPayload {
   ok: true;
@@ -9,6 +12,9 @@ export interface HealthPayload {
 
 export interface WorkerDeps {
   clock?: Clock;
+  sessionManager?: SessionManager;
+  evidenceStore?: EvidenceLifecycleStore;
+  logger?: AuditLogger;
 }
 
 function jsonResponse(body: unknown, status: number): Response {
@@ -39,6 +45,24 @@ export function createWorkerHandler(deps: WorkerDeps = {}): {
           timestampMs: clock.nowMs(),
         };
         return jsonResponse(payload, 200);
+      }
+
+      if (
+        request.method === "GET" &&
+        url.pathname.startsWith("/api/evidence/") &&
+        deps.sessionManager &&
+        deps.evidenceStore
+      ) {
+        const objectId = url.pathname.slice("/api/evidence/".length);
+        if (!objectId || objectId.includes("/")) {
+          return jsonResponse({ ok: false, error: "INVALID_EVIDENCE_ID" }, 400);
+        }
+        return handleEvidenceRead(request, objectId, {
+          sessionManager: deps.sessionManager,
+          evidenceStore: deps.evidenceStore,
+          clock,
+          logger: deps.logger,
+        });
       }
 
       return jsonResponse({ ok: false, error: "NOT_FOUND" }, 404);
