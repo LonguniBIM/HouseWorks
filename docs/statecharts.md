@@ -24,20 +24,21 @@ stateDiagram-v2
     RECEIPT_G5 --> DONE : immutable_receipt_VERIFIED
 ```
 
-## 2. Chore Occurrence & Execution Attempt (`D01`, `D04`, `ED-02`)
+## 2. Chore Occurrence & Execution Attempt (`D03`, `D05`, `D07`, `ED-02`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> OPEN : materialized_for_household_date
-    OPEN --> IN_PROGRESS : start_with_committed_Before_photo_D01
-    OPEN --> EXPIRED_MISSED : now_gte_day_end_cutoff_ED02
-    IN_PROGRESS --> SUBMITTED_PENDING_REVIEW : submit_with_committed_After_photo
-    IN_PROGRESS --> EXPIRED_MISSED : now_gte_day_end_cutoff_ED02
-    SUBMITTED_PENDING_REVIEW --> APPROVED : parent_approves
-    SUBMITTED_PENDING_REVIEW --> REJECTED_REDO : parent_rejects_first_attempt_D04
-    REJECTED_REDO --> IN_PROGRESS : child_starts_single_redo_with_new_Before
-    REJECTED_REDO --> EXPIRED_MISSED : now_gte_day_end_cutoff_ED02
-    SUBMITTED_PENDING_REVIEW --> FINAL_REJECTED : parent_rejects_redo_D04
+    [*] --> READY : materialized_for_household_date
+    READY --> EXCUSED : parent_excuses_unstarted_D02
+    READY --> RUNNING : start_after_Before_storage_or_no_photo_A01
+    READY --> CLOSED_UNSUBMITTED : now_gte_day_end_cutoff_ED02
+    RUNNING --> SUBMITTED_WAITING_REFLECTION : submit_after_stored_evidence_strict_lt_x
+    RUNNING --> CLOSED_UNSUBMITTED_WITH_BEFORE : now_gte_day_end_cutoff_ED02_A11
+    SUBMITTED_WAITING_REFLECTION --> PARENT_PENDING : reflection_complete_ED09
+    PARENT_PENDING --> FINAL_APPROVED_OR_INCOMPLETE_OR_REJECTED : parent_finalizes_atomically_D05
+    PARENT_PENDING --> REDO_PENDING : parent_requests_single_redo_D07
+    REDO_PENDING --> RUNNING : child_starts_redo_with_original_duration
+    REDO_PENDING --> PARENT_PENDING : redo_cutoff_passed_fallback_to_original_ED19
 ```
 
 ## 3. Private Photo Evidence Retention (`SEC-002`, `ED-11`, `ED-12`)
@@ -52,24 +53,27 @@ stateDiagram-v2
     FINALIZED_RETENTION_72H --> PURGED : now_gt_finalized_at_plus_72h_ED12
 ```
 
-## 4. Weekly Payout Period & Snapshot (`ED-03`, `ED-04`, `ED-05`)
+## 4. Four-Month Review Period & Frozen Baseline (`D09`, `D10`, `ED-03`, `ED-04`, `ED-05`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> DRAFT_CONFIG : parent_sets_weekly_cap_S_and_denominator_D
-    DRAFT_CONFIG --> ACTIVE_WEEK : week_start_freezes_S_D_and_NO_BUDGET_flag_ED04_ED05
-    ACTIVE_WEEK --> ACTIVE_WEEK : approval_writes_immutable_6dec_award_ED03
-    ACTIVE_WEEK --> CLOSED_SNAPSHOT : week_end_seals_payout_ledger
+    [*] --> DRAFT_OR_NO_BUDGET : period_cycle_Sep_Jan_May_or_first_join
+    DRAFT_OR_NO_BUDGET --> NO_BUDGET_BLOCKED : S_k_equals_0_blocks_own_period_starts_ED05
+    DRAFT_OR_NO_BUDGET --> FROZEN_ACTIVE_PERIOD : freeze_actual_S_k_and_D_k_before_first_execution_ED04
+    FROZEN_ACTIVE_PERIOD --> FROZEN_ACTIVE_PERIOD : atomic_6dec_awards_attributed_to_original_period_ED03
+    FROZEN_ACTIVE_PERIOD --> HISTORICAL_PERIOD : period_end_reached_baselines_remain_immutable
 ```
 
-## 5. Child Daily Streak Progression (`D09`, `ED-13`, `ED-14`)
+## 5. Child Daily COMMON Streak Progression (`D12`, `ED-13`, `ED-14`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PROVISIONAL_TODAY : scheduled_tasks_pending_or_active_ED13
-    PROVISIONAL_TODAY --> CONFIRMED_STREAK_DAY : all_required_approved_with_min_1_ED14
-    PROVISIONAL_TODAY --> REST_DAY_EXEMPT : zero_scheduled_tasks_preserves_prior_streak_ED14
-    PROVISIONAL_TODAY --> BROKEN_STREAK : cutoff_passed_with_unapproved_required_task_ED02
+    [*] --> OPEN_TODAY : current_household_local_date_ED13
+    OPEN_TODAY --> PROVISIONAL : plausible_accepted_COMMON_submission_awaiting_review
+    OPEN_TODAY --> NONQUALIFYING_CLOSED : day_end_passed_without_qualifying_or_pending_COMMON
+    PROVISIONAL --> QUALIFIED : parent_approves_at_least_one_full_COMMON_D12
+    PROVISIONAL --> NONQUALIFYING_CLOSED : parent_rejects_or_accepts_incomplete_only
+    QUALIFIED --> NONQUALIFYING_CLOSED : next_day_has_no_qualifying_COMMON_no_freezes
 ```
 
 ## 6. Child PIN Authentication & Rate Limit (`ARCH-003`, `ED-07`)

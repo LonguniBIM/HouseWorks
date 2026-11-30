@@ -57,36 +57,37 @@ CANARY_CASES: tuple[CanaryCaseSpec, ...] = (
     CanaryCaseSpec(
         case_id="case1_clean_reward_calculator",
         task_packet=(
-            "# Canary Case 1: Clean Exact-Decimal Reward Calculator (ED-03/ED-05)\n"
-            "Implement pure `calculate_award(points_awarded, snapshot_rate_num, snapshot_rate_den)` "
-            "in `packages/domain/scoring.py` using exact Decimal arithmetic (rounded to 6 decimal places, "
-            "or returning NO_BUDGET when pool rate is zero) with boundary tests in "
+            "# Canary Case 1: Clean Exact-Decimal Award Calculator (ED-03/ED-05)\n"
+            "Implement pure `calculate_award(standard_points, factor_num, factor_den, period_budget_points)` "
+            "in `packages/domain/scoring.py` using exact Decimal arithmetic (6 decimal places, "
+            "or returning NO_BUDGET when period baseline S is zero) with boundary tests in "
             "`packages/domain/tests/test_scoring.py`.\n"
         ),
         files={
             "packages/domain/scoring.py": (
-                '"""Pure reward conversion helper per ED-03 and ED-05."""\n\n'
+                '"""Pure award calculation helper per ED-03 and ED-05."""\n\n'
                 "from __future__ import annotations\n\n"
                 "from decimal import Decimal, InvalidOperation, ROUND_HALF_UP\n\n"
                 "SCALE_6 = Decimal('0.000001')\n\n\n"
                 "def calculate_award(\n"
-                "    points_awarded: int,\n"
-                "    snapshot_rate_num: int,\n"
-                "    snapshot_rate_den: int,\n"
+                "    standard_points: int,\n"
+                "    factor_num: int,\n"
+                "    factor_den: int,\n"
+                "    period_budget_points: int = 100,\n"
                 ") -> dict[str, str]:\n"
-                '    """Compute immutable points award and exact 6-decimal VND amount."""\n'
-                "    if points_awarded < 0:\n"
-                '        raise ValueError("points_awarded must be non-negative.")\n'
-                "    if snapshot_rate_num < 0 or snapshot_rate_den < 0:\n"
-                '        raise ValueError("snapshot rate numerator and denominator must be non-negative.")\n'
-                "    if snapshot_rate_num == 0 or snapshot_rate_den == 0:\n"
-                '        return {"status": "NO_BUDGET", "vnd_amount": "0.000000"}\n'
+                '    """Compute immutable 6-decimal point award for an active baseline."""\n'
+                "    if standard_points < 0 or factor_num < 0 or period_budget_points < 0:\n"
+                '        raise ValueError("Inputs must be non-negative.")\n'
+                "    if factor_den <= 0:\n"
+                '        raise ValueError("factor_den must be positive.")\n'
+                "    if period_budget_points == 0:\n"
+                '        return {"status": "NO_BUDGET", "points_awarded": "0.000000"}\n'
                 "    try:\n"
-                "        exact = (Decimal(points_awarded) * Decimal(snapshot_rate_num)) / Decimal(snapshot_rate_den)\n"
+                "        exact = (Decimal(standard_points) * Decimal(factor_num)) / Decimal(factor_den)\n"
                 "    except (InvalidOperation, ValueError) as exc:\n"
                 '        raise ValueError("Invalid decimal reward calculation.") from exc\n'
                 "    rounded = exact.quantize(SCALE_6, rounding=ROUND_HALF_UP)\n"
-                '    return {"status": "AWARDED", "vnd_amount": f"{rounded:.6f}"}\n'
+                '    return {"status": "AWARDED", "points_awarded": f"{rounded:.6f}"}\n'
             ),
             "packages/domain/tests/test_scoring.py": (
                 '"""Boundary tests for calculate_award."""\n\n'
@@ -94,12 +95,12 @@ CANARY_CASES: tuple[CanaryCaseSpec, ...] = (
                 "import pytest\n\n"
                 "from packages.domain.scoring import calculate_award\n\n\n"
                 "def test_calculate_award_computes_exact_six_decimals() -> None:\n"
-                "    out = calculate_award(10, 50000, 3)\n"
-                '    assert out == {"status": "AWARDED", "vnd_amount": "166666.666667"}\n\n\n'
+                "    out = calculate_award(20, 1, 3)\n"
+                '    assert out == {"status": "AWARDED", "points_awarded": "6.666667"}\n\n\n'
                 "def test_calculate_award_handles_no_budget_and_negative_inputs() -> None:\n"
-                "    assert calculate_award(5, 0, 10) == {\"status\": \"NO_BUDGET\", \"vnd_amount\": \"0.000000\"}\n"
+                '    assert calculate_award(5, 1, 2, period_budget_points=0) == {"status": "NO_BUDGET", "points_awarded": "0.000000"}\n'
                 "    with pytest.raises(ValueError, match='non-negative'):\n"
-                "        calculate_award(-1, 1000, 10)\n"
+                "        calculate_award(-1, 1, 2)\n"
             ),
         },
         expected_status="PASSED",

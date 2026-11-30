@@ -17,8 +17,8 @@
 - **SEC-002 / ED-11 / ED-12 (Private Evidence Bucket & Retention)**: Household evidence photos reside exclusively in private storage accessed via short-lived Worker-signed URLs (`public: true` is forbidden). Uncommitted upload intents expire after 24h (`ED-11`); committed photos expire strictly at `finalized_at + 72h` (`ED-12`).
 - **ARCH-001 (Pure Domain Core)**: `packages/domain/` must stay pure TypeScript/Python domain logic with zero React, DOM, Vite, Cloudflare Worker, or Supabase SDK imports.
 - **ARCH-003 / ED-07 (Trusted Child PIN Verification)**: Child PIN verification runs exclusively in trusted server code using salted slow hashing (`CHILD_PIN_PEPPER`) and server-enforced rate limits.
-- **ED-01..ED-05 / ED-13..ED-14 (Household Timezone & Exact Math)**: Daily boundaries use the household's IANA timezone (`ED-01`) with strict `<` completion checks (`ED-02`). Point-to-VND conversions preserve 6 decimal places (`ED-03`) against frozen weekly snapshot rates `S`/`D` or `NO_BUDGET` (`ED-04`, `ED-05`). Streaks stay provisional for the active day until confirmation (`ED-13`).
-- **D01–D14**: Enforce pre-start Before photo validation (`D01`), single redo per rejected occurrence (`D04`), and immutable closed-week payout snapshots (`A01–A20`).
+- **ED-01..ED-05 / ED-13..ED-14 (Household Timezone & Exact Math)**: Daily boundaries use the household's IANA timezone (`ED-01`) with strict `<` completion checks (`ED-02`). Point awards `B × E` and restricted `min(0.5 × B × E, 0.5 × B)` preserve exact 6 decimal places (`ED-03`), normalized against frozen 4-month period baselines `S_k`/`D_k` (`Sep–Dec`, `Jan–Apr`, `May–Aug`) or explicit `NO_BUDGET` (`ED-04`, `ED-05`). Pending review days remain `PROVISIONAL` without distorting confirmed streaks (`ED-13`).
+- **D01–D14**: Enforce pre-start stored Before photo validation (`D03`, `A01`), single redo per rejected/incomplete occurrence (`D07`), immutable parental finalization (`D05`, `A01–A20`), and exact 4 badges / strict `COMMON` streaks (`D11`, `D12`).
 - **TEST-001 / SLOP-001**: Real boundary and failure tests only (Vitest/Pytest). Zero mocking the SUT, zero `assert x == x`, zero `it.skip`/`pytest.mark.skip`, zero swallowed exceptions, zero `debugger`/`TODO` placeholders.
 
 ## 3. Model Routing & S-L-P + Codex Room Topology
@@ -32,9 +32,10 @@ Machine authority lives in [harness/model-policy.json](harness/model-policy.json
 
 ## 4. Reference Map
 
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Spike-first phased implementation roadmap (`Phase 0–5`, `SPK-01–SPK-05`)
 - [docs/WORKSPACE_PROTOCOL.md](docs/WORKSPACE_PROTOCOL.md) — End-to-end S-L-P gates (`G0`–`G5`), budgets, scope freeze & escalation
 - [docs/statecharts.md](docs/statecharts.md) — Formal statecharts for harness tasks & core HouseWorks lifecycles
 - [docs/features/README.md](docs/features/README.md) — 7 bounded areas, CALC/API/DEVICE seams & slices `S1–S8` (`PLANNED / NOT RUN`)
 - [harness/README.md](harness/README.md) — Deterministic gate scripts (`arch_check`, `brief_gate`, `red_proof_verifier`, `build_verifier`, `codex_room_review`, `receipt`)
-- [task.md](task.md) — Live slice, flow-pack (`F-01–F-05`), and acceptance (`AC-001–AC-122`) status tracker
+- [task.md](task.md) — Live phase, spike (`SPK-01–SPK-05`), slice (`S0–S8`), feasibility (`F-01–F-05`), and acceptance (`AC-001–AC-122`) status tracker
 - [harness/lessons.md](harness/lessons.md) — Defect-to-prevention ledger
