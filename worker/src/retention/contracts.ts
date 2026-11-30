@@ -3,6 +3,12 @@ import { sha256Hex } from "../auth/session.js";
 
 export const INTENT_ORPHAN_TTL_MS = 24 * 3_600_000;
 export const FINAL_EVIDENCE_RETENTION_MS = 72 * 3_600_000;
+export const ALLOWED_EVIDENCE_MIME_TYPES: ReadonlySet<string> = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+]);
 
 export type EvidenceStage = "BEFORE" | "AFTER" | "REDO";
 export type IntentStatus = "OPEN" | "COMMITTED" | "ORPHAN_EXPIRED";
@@ -103,6 +109,7 @@ export interface FinalizeResponse {
     | "ALREADY_FINALIZED"
     | "IDEMPOTENCY_PAYLOAD_MISMATCH"
     | "INVALID_HANDLING_STATE"
+    | "INVALID_AWARD_FOR_OUTCOME"
     | "VERSION_CONFLICT"
     | "FORBIDDEN"
     | "NOT_FOUND";
@@ -161,6 +168,9 @@ export class EvidenceLifecycleStore {
     byteSize: number;
     nowMs: number;
   }): EvidenceIntentRecord {
+    if (!ALLOWED_EVIDENCE_MIME_TYPES.has(params.mimeType)) {
+      throw new Error(`Unsupported evidence MIME type: ${params.mimeType}`);
+    }
     const record: EvidenceIntentRecord = {
       ...params,
       status: "OPEN",
@@ -196,6 +206,10 @@ export class EvidenceLifecycleStore {
     }
     if (params.nowMs >= intent.expiresAtMs) {
       return { committed: false, reason: "INTENT_EXPIRED" };
+    }
+    const occ = this.occurrences.get(intent.occurrenceId);
+    if (occ?.handlingState === "FINAL") {
+      return { committed: false, reason: "OCCURRENCE_ALREADY_FINAL" };
     }
 
     const updatedIntent: EvidenceIntentRecord = {
@@ -342,10 +356,19 @@ export class EvidenceLifecycleStore {
         retentionJob: null,
       };
     }
-    if (occ.handlingState === "WAITING_REFLECTION" && cmd.outcome !== "REJECTED" && cmd.outcome !== "NOT_COMPLETED") {
+    if (occ.handlingState === "WAITING_REFLECTION" && cmd.outcome !== "REJECTED") {
       return {
         status: 409,
         code: "INVALID_HANDLING_STATE",
+        replayed: false,
+        finalReview: null,
+        retentionJob: null,
+      };
+    }
+    if ((cmd.outcome === "REJECTED" || cmd.outcome === "NOT_COMPLETED") && cmd.awardMicro !== 0n) {
+      return {
+        status: 409,
+        code: "INVALID_AWARD_FOR_OUTCOME",
         replayed: false,
         finalReview: null,
         retentionJob: null,

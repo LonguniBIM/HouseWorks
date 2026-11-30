@@ -1,6 +1,6 @@
 # SPK-04 (Local) — Evidence Retention Races, Private Gateway & Free-Tier Capacity Model
 
-- **Packet**: `hw-p1a-03` (Phase 1 — Track 1A, local baseline)
+- **Packet**: `hw-p1a-03` + `hw-p1a-04` hardening (Phase 1 — Track 1A, local baseline)
 - **Status**: Local transactional state contracts, HTTP gateway tests, and capacity math `PASSED`; **Cloud Supabase Storage physical deletion, Cloudflare Cron Trigger scheduling, and real-device iOS/iPad upload tests (`F-05`, `SPK-03`, `SPK-04` cloud) remain `PLANNED / NOT RUN` for Track 1B / `S6`**.
 - **Covered Invariants**: `SEC-001`, `SEC-002`, `ED-10`, `ED-11`, `ED-12`, `A11`, `A12`, `A20`, `F-05`, `R02`, `R04`, `AC-004`, `AC-005`, `AC-042`, `AC-046`, `AC-064`, `AC-066`, `AC-119`.
 
@@ -11,21 +11,22 @@ Implemented in `worker/src/retention/contracts.ts`, `worker/src/evidence/gateway
 1. **Mutual Exclusion Between `+24h` Orphan Sweep and `Start` / `Submit` (`ED-11`, `AC-066`)**:
    - `createUploadIntent` opens intents with `expiresAtMs = createdAtMs + 86_400_000` (`+24h`).
    - `commitIntent` requires `status === "OPEN"` and `nowMs < expiresAtMs` before atomically transitioning to `COMMITTED` and registering the `EvidenceObjectRecord`.
-   - In SQL, `commit_evidence_intent` locks the `evidence_intents` row (`FOR UPDATE`) and only commits `WHERE status = 'OPEN' AND expires_at > p_now`, while `expire_orphan_intents` uses `FOR UPDATE SKIP LOCKED` on `status = 'OPEN' AND expires_at <= p_now`.
+   - In SQL, `commit_evidence_intent` locks the `evidence_intents` row (`FOR UPDATE`) and only commits `WHERE status = 'OPEN' AND expires_at > p_now`, while `expire_orphan_intents` uses `FOR UPDATE SKIP LOCKED` on `status = 'OPEN' AND expires_at <= p_now`. In addition, `commitIntent` blocks committing once the target occurrence reaches `FINAL` (`OCCURRENCE_ALREADY_FINAL`), and `REVOKE ALL ON FUNCTION ... FROM PUBLIC, anon, authenticated` closes Postgres default `PUBLIC` RPC execution (`GRANT EXECUTE` conditionally restricted to `service_role`).
    - Once committed, committed photos never appear in orphan sweeps (`+24h`, `+48h`, `+720h` verified). Expired `ORPHAN_EXPIRED` intents deterministically fail late `commitIntent` calls with `INTENT_STATE_ORPHAN_EXPIRED`.
 2. **Abandoned `Before`-Only Preservation Until Zero-Only Finalization (`A11`, `AC-046`)**:
-   - A committed `BEFORE` evidence photo on a `WAITING_REFLECTION` occurrence survives `+48h` orphan sweeps with `photoDueAtMs = null`.
-   - `finalizeOccurrence` rejects `APPROVED_FULL` on `WAITING_REFLECTION` (`409 INVALID_HANDLING_STATE`) while allowing zero-only `NOT_COMPLETED`, at which point `photoDueAtMs` becomes `finalDecisionAtMs + 259_200_000` (`+72h`).
+   - A committed `BEFORE` evidence photo on a closed zero-only `PARENT_PENDING` occurrence survives `+48h` orphan sweeps with `photoDueAtMs = null`, while `WAITING_REFLECTION` enforces `REJECTED`-only finalization per Spec §6.
+   - `finalizeOccurrence` rejects `NOT_COMPLETED` from `WAITING_REFLECTION` and rejects non-zero awards on `REJECTED`/`NOT_COMPLETED` (`409 INVALID_AWARD_FOR_OUTCOME`, `D06`); finalizing `NOT_COMPLETED` with `0n` sets `photoDueAtMs = finalDecisionAtMs + 259_200_000` (`+72h`).
 3. **Concurrent `Finalize` Idempotency & Immutable Award Finality (`ED-10`, `A12`, `AC-042`, `AC-119`)**:
    - Stale `expectedVersion` returns `409 VERSION_CONFLICT`.
    - Same `idempotencyKey` + same payload hash returns `200 IDEMPOTENT_REPLAY` with the original canonical review.
    - Same `idempotencyKey` + altered payload fails with `409 IDEMPOTENCY_PAYLOAD_MISMATCH`.
    - Concurrent second parent with a fresh key on an already `FINAL` occurrence returns `200 ALREADY_FINALIZED` with the winning parent's canonical `FinalReviewRecord` without mutating points or duplicating `retention_jobs`.
 4. **Private Evidence Read Gateway & Instant `+72h` Cut-off (`SEC-001`, `SEC-002`, `ED-12`, `A20`)**:
+   - Both SQL schema and `createUploadIntent` restrict `mimeType` to `image/jpeg | image/png | image/webp | image/heic`, and `handleEvidenceRead` rejects unexpected MIME types with `415 UNSUPPORTED_MEDIA_TYPE`.
    - `GET /api/evidence/:id` (`handleEvidenceRead`) returns:
      - `401` when unauthenticated, expired, revoked, or using a stale pre-downgrade parent session (`session_version` mismatch);
      - `403` for cross-household reads (`AC-005`) or cross-child reads within the same household (`AC-004`);
-     - `200` with `Cache-Control: private, no-store`, `Pragma: no-cache`, `Vary: Cookie`, and `X-Content-Type-Options: nosniff` before `photoDueAtMs`;
+     - `200` with `Cache-Control: private, no-store`, `Pragma: no-cache`, `Vary: Cookie`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox` before `photoDueAtMs` (resolving against `obj.photoDueAtMs ?? occ?.finalReview?.photoDueAtMs`);
      - `410` immediately at `nowMs >= final_decision_at + 72h` even while `purgedAtMs === null` (before async Storage deletion completes).
    - Redacted `AuditLogger` events contain only `{ timestampMs, route, objectId, actorRole, status, outcome }` with zero cookies, tokens, PINs, or `storagePath` strings.
 

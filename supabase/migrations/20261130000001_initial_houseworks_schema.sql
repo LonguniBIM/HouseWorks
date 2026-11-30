@@ -180,7 +180,7 @@ CREATE TABLE evidence_intents (
   attempt_id UUID NOT NULL REFERENCES task_attempts(id) ON DELETE CASCADE,
   stage TEXT NOT NULL CHECK (stage IN ('BEFORE', 'AFTER', 'REDO')),
   object_key TEXT NOT NULL UNIQUE,
-  mime_type TEXT NOT NULL,
+  mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp', 'image/heic')),
   expected_bytes INTEGER NOT NULL CHECK (expected_bytes > 0),
   status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'COMMITTED', 'ORPHAN_EXPIRED', 'PURGED')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -204,7 +204,7 @@ CREATE TABLE evidence_objects (
   stage TEXT NOT NULL CHECK (stage IN ('BEFORE', 'AFTER', 'REDO')),
   storage_bucket TEXT NOT NULL,
   storage_path TEXT NOT NULL UNIQUE,
-  mime_type TEXT NOT NULL,
+  mime_type TEXT NOT NULL CHECK (mime_type IN ('image/jpeg', 'image/png', 'image/webp', 'image/heic')),
   byte_size INTEGER NOT NULL CHECK (byte_size > 0),
   is_committed BOOLEAN NOT NULL DEFAULT TRUE,
   photo_due_at TIMESTAMPTZ,
@@ -298,7 +298,9 @@ ALTER TABLE final_reviews ENABLE ROW LEVEL SECURITY;
 ALTER TABLE awards ENABLE ROW LEVEL SECURITY;
 ALTER TABLE retention_jobs ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated;
 
 -- 8. Atomic Trusted Server Functions (pgcrypto PIN verify + throttle, guarded intent commit/orphan)
 CREATE OR REPLACE FUNCTION verify_child_pin_with_throttle(
@@ -467,6 +469,15 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION verify_child_pin_with_throttle(UUID, UUID, TEXT, TIMESTAMPTZ) FROM anon, authenticated;
-REVOKE ALL ON FUNCTION commit_evidence_intent(UUID, UUID, TIMESTAMPTZ) FROM anon, authenticated;
-REVOKE ALL ON FUNCTION expire_orphan_intents(TIMESTAMPTZ, INTEGER) FROM anon, authenticated;
+REVOKE ALL ON FUNCTION verify_child_pin_with_throttle(UUID, UUID, TEXT, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION commit_evidence_intent(UUID, UUID, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION expire_orphan_intents(TIMESTAMPTZ, INTEGER) FROM PUBLIC, anon, authenticated;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    GRANT EXECUTE ON FUNCTION verify_child_pin_with_throttle(UUID, UUID, TEXT, TIMESTAMPTZ) TO service_role;
+    GRANT EXECUTE ON FUNCTION commit_evidence_intent(UUID, UUID, TIMESTAMPTZ) TO service_role;
+    GRANT EXECUTE ON FUNCTION expire_orphan_intents(TIMESTAMPTZ, INTEGER) TO service_role;
+  END IF;
+END $$;

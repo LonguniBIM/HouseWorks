@@ -85,7 +85,7 @@ describe("SPK-04 Local: +24h orphan vs commit mutual exclusion & abandoned Befor
       householdId,
       childProfileId: childId,
       occurrenceVersion: 1,
-      handlingState: "WAITING_REFLECTION",
+      handlingState: "PARENT_PENDING",
       finalReview: null,
     });
     store.createUploadIntent({
@@ -113,21 +113,22 @@ describe("SPK-04 Local: +24h orphan vs commit mutual exclusion & abandoned Befor
     expect(store.sweepExpiredOrphans(BASE_NOW_MS + 2 * DAY_MS)).toEqual([]);
     expect(store.getObject("obj-before-only")?.photoDueAtMs).toBeNull();
 
-    // WAITING_REFLECTION refuses APPROVED_FULL while allowing zero-only NOT_COMPLETED
-    const blockedApprove = await store.finalizeOccurrence({
-      idempotencyKey: "fin-bad-approve",
+    // D06: NOT_COMPLETED with non-zero award fails with 409 INVALID_AWARD_FOR_OUTCOME
+    const nonZeroNotCompleted = await store.finalizeOccurrence({
+      idempotencyKey: "fin-nonzero-zero-outcome",
       actorParentId: "parent-01",
       householdId,
       occurrenceId: "occ-before-only",
       expectedVersion: 1,
-      outcome: "APPROVED_FULL",
+      outcome: "NOT_COMPLETED",
       participation: "NEUTRAL",
       awardMicro: 10_000_000n,
       nowMs: BASE_NOW_MS + 2 * DAY_MS,
     });
-    expect(blockedApprove.status).toBe(409);
-    expect(blockedApprove.code).toBe("INVALID_HANDLING_STATE");
+    expect(nonZeroNotCompleted.status).toBe(409);
+    expect(nonZeroNotCompleted.code).toBe("INVALID_AWARD_FOR_OUTCOME");
 
+    // Zero-only PARENT_PENDING finalizes NOT_COMPLETED with 0n and starts +72h timer
     const finalizedAtMs = BASE_NOW_MS + 2 * DAY_MS + 10_000;
     const zeroFinal = await store.finalizeOccurrence({
       idempotencyKey: "fin-not-completed",
@@ -144,6 +145,66 @@ describe("SPK-04 Local: +24h orphan vs commit mutual exclusion & abandoned Befor
     expect(zeroFinal.code).toBe("FINALIZED");
     expect(zeroFinal.finalReview?.photoDueAtMs).toBe(finalizedAtMs + THREE_DAYS_MS);
     expect(store.getObject("obj-before-only")?.photoDueAtMs).toBe(finalizedAtMs + THREE_DAYS_MS);
+  });
+
+  it("enforces Spec §6 WAITING_REFLECTION reject-only and D06 zero-only award guards", async () => {
+    const store = new EvidenceLifecycleStore();
+    const householdId = SYNTHETIC_HOUSEHOLD.householdId;
+    const childId = SYNTHETIC_CHILD_PROFILES[0].childProfileId;
+
+    store.seedOccurrence({
+      occurrenceId: "occ-wait-refl",
+      householdId,
+      childProfileId: childId,
+      occurrenceVersion: 1,
+      handlingState: "WAITING_REFLECTION",
+      finalReview: null,
+    });
+
+    // WAITING_REFLECTION rejects NOT_COMPLETED and APPROVED_FULL
+    const blockedNotCompleted = await store.finalizeOccurrence({
+      idempotencyKey: "fin-wr-not-completed",
+      actorParentId: "parent-01",
+      householdId,
+      occurrenceId: "occ-wait-refl",
+      expectedVersion: 1,
+      outcome: "NOT_COMPLETED",
+      participation: "NEUTRAL",
+      awardMicro: 0n,
+      nowMs: BASE_NOW_MS,
+    });
+    expect(blockedNotCompleted.status).toBe(409);
+    expect(blockedNotCompleted.code).toBe("INVALID_HANDLING_STATE");
+
+    // WAITING_REFLECTION rejects REJECTED when awardMicro > 0n
+    const nonZeroRejected = await store.finalizeOccurrence({
+      idempotencyKey: "fin-wr-nonzero-reject",
+      actorParentId: "parent-01",
+      householdId,
+      occurrenceId: "occ-wait-refl",
+      expectedVersion: 1,
+      outcome: "REJECTED",
+      participation: "NEGATIVE",
+      awardMicro: 5_000_000n,
+      nowMs: BASE_NOW_MS + 1_000,
+    });
+    expect(nonZeroRejected.status).toBe(409);
+    expect(nonZeroRejected.code).toBe("INVALID_AWARD_FOR_OUTCOME");
+
+    // WAITING_REFLECTION accepts REJECTED with 0n
+    const validReject = await store.finalizeOccurrence({
+      idempotencyKey: "fin-wr-valid-reject",
+      actorParentId: "parent-01",
+      householdId,
+      occurrenceId: "occ-wait-refl",
+      expectedVersion: 1,
+      outcome: "REJECTED",
+      participation: "NEGATIVE",
+      awardMicro: 0n,
+      nowMs: BASE_NOW_MS + 2_000,
+    });
+    expect(validReject.status).toBe(200);
+    expect(validReject.code).toBe("FINALIZED");
   });
 });
 
@@ -321,7 +382,37 @@ describe("SPK-04 Local: Private evidence gateway access control, +72h denial & r
     expect(unauthRes.status).toBe(401);
     expect(unauthRes.headers.get("Cache-Control")).toBe("private, no-store");
 
-    // 2. Authorized parent reads 200 with private headers
+    // 1.5 MIME allowlist rejects text/html and image/svg+xml at intent creation
+    expect(() =>
+      evidenceStore.createUploadIntent({
+        intentId: "int-html",
+        householdId: hh1,
+        childProfileId: childA,
+        occurrenceId: "occ-ev",
+        attemptId: "att-html",
+        stage: "BEFORE",
+        objectKey: "xss.html",
+        mimeType: "text/html",
+        byteSize: 12,
+        nowMs: BASE_NOW_MS,
+      }),
+    ).toThrow("Unsupported evidence MIME type: text/html");
+    expect(() =>
+      evidenceStore.createUploadIntent({
+        intentId: "int-svg",
+        householdId: hh1,
+        childProfileId: childA,
+        occurrenceId: "occ-ev",
+        attemptId: "att-svg",
+        stage: "BEFORE",
+        objectKey: "xss.svg",
+        mimeType: "image/svg+xml",
+        byteSize: 12,
+        nowMs: BASE_NOW_MS,
+      }),
+    ).toThrow("Unsupported evidence MIME type: image/svg+xml");
+
+    // 2. Authorized parent reads 200 with private + CSP sandbox headers
     const parentRes = await handler.fetch(
       new Request("https://houseworks.example/api/evidence/obj-ev", {
         headers: { Cookie: `hw_session=${parentHh1.token}` },
@@ -331,6 +422,7 @@ describe("SPK-04 Local: Private evidence gateway access control, +72h denial & r
     expect(parentRes.headers.get("Cache-Control")).toBe("private, no-store");
     expect(parentRes.headers.get("Pragma")).toBe("no-cache");
     expect(parentRes.headers.get("Vary")).toBe("Cookie");
+    expect(parentRes.headers.get("Content-Security-Policy")).toBe("sandbox");
     expect(new Uint8Array(await parentRes.arrayBuffer())).toEqual(new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
 
     // 3. Cross-household parent denied with 403 (AC-005)
@@ -405,5 +497,29 @@ describe("SPK-04 Local: Private evidence gateway access control, +72h denial & r
     expect(serializedAudit).not.toContain(freshParent.token);
     expect(serializedAudit).not.toContain(parentHh1.token);
     expect(serializedAudit).not.toContain("secret-after-path.jpg");
+
+    // 6. Late commit after occurrence FINAL is rejected (OCCURRENCE_ALREADY_FINAL)
+    evidenceStore.createUploadIntent({
+      intentId: "int-post-final",
+      householdId: hh1,
+      childProfileId: childA,
+      occurrenceId: "occ-ev",
+      attemptId: "att-post-final",
+      stage: "AFTER",
+      objectKey: "late-after.jpg",
+      mimeType: "image/jpeg",
+      byteSize: 4,
+      nowMs: finalAtMs + 1_000,
+    });
+    const postFinalCommit = evidenceStore.commitIntent({
+      intentId: "int-post-final",
+      objectId: "obj-post-final",
+      householdId: hh1,
+      attemptId: "att-post-final",
+      contentBytes: new Uint8Array([1, 2, 3, 4]),
+      nowMs: finalAtMs + 2_000,
+    });
+    expect(postFinalCommit.committed).toBe(false);
+    expect(postFinalCommit.reason).toBe("OCCURRENCE_ALREADY_FINAL");
   });
 });
