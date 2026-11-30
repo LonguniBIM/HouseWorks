@@ -27,28 +27,50 @@ export interface StreakOccurrenceFact {
 
 /**
  * Determine which single local calendar date a finalized APPROVED_FULL COMMON occurrence
- * contributes to (D12, A16, AC-093, AC-094, AC-095).
+ * contributes to (D12, A16, AC-093, AC-094, AC-095). Fails closed on inconsistent claims.
  */
 export function resolveStreakAttributionDate(fact: StreakOccurrenceFact): LocalDate | null {
   if (fact.category !== "COMMON" || fact.finalOutcome !== "APPROVED_FULL") {
     return null;
   }
-  if (fact.acceptedRedoClaim === "FULL" && fact.redoPurpose === "WORK_CORRECTION") {
-    if (!fact.acceptedRedoCompletionDate) {
-      throw new Error(`Occurrence ${fact.occurrenceId} missing acceptedRedoCompletionDate for WORK_CORRECTION`);
+  if (fact.redoPurpose === "WORK_CORRECTION") {
+    if (fact.acceptedRedoClaim === "UNFINISHED") {
+      throw new Error(
+        `Inconsistent occurrence ${fact.occurrenceId}: APPROVED_FULL WORK_CORRECTION redo cannot have UNFINISHED redo claim`,
+      );
     }
-    return fact.acceptedRedoCompletionDate;
-  }
-  if (fact.acceptedRedoClaim === "FULL" && fact.redoPurpose === "EVIDENCE_ONLY") {
-    if (!fact.acceptedOriginalCompletionDate) {
-      throw new Error(`Occurrence ${fact.occurrenceId} missing acceptedOriginalCompletionDate for EVIDENCE_ONLY`);
+    if (fact.acceptedRedoClaim === "FULL") {
+      if (!fact.acceptedRedoCompletionDate) {
+        throw new Error(
+          `Occurrence ${fact.occurrenceId} missing acceptedRedoCompletionDate for WORK_CORRECTION`,
+        );
+      }
+      return fact.acceptedRedoCompletionDate;
+    }
+    // Failed/expired redo fallback to accepted FULL original result
+    if (fact.acceptedOriginalClaim !== "FULL" || !fact.acceptedOriginalCompletionDate) {
+      throw new Error(
+        `Inconsistent occurrence ${fact.occurrenceId}: APPROVED_FULL fallback requires FULL original claim and date`,
+      );
     }
     return fact.acceptedOriginalCompletionDate;
   }
-  if (fact.acceptedOriginalClaim === "FULL" && fact.acceptedOriginalCompletionDate) {
+
+  if (fact.redoPurpose === "EVIDENCE_ONLY") {
+    if (fact.acceptedOriginalClaim !== "FULL" || !fact.acceptedOriginalCompletionDate) {
+      throw new Error(
+        `Occurrence ${fact.occurrenceId} EVIDENCE_ONLY redo requires accepted FULL original submission`,
+      );
+    }
     return fact.acceptedOriginalCompletionDate;
   }
-  return null;
+
+  if (fact.acceptedOriginalClaim !== "FULL" || !fact.acceptedOriginalCompletionDate) {
+    throw new Error(
+      `Inconsistent occurrence ${fact.occurrenceId}: APPROVED_FULL requires accepted FULL original submission`,
+    );
+  }
+  return fact.acceptedOriginalCompletionDate;
 }
 
 export interface StreakDayEntry {
@@ -62,11 +84,18 @@ export interface StreakRun {
   endDate: LocalDate;
 }
 
+export interface UnresolvedWorkCorrectionAttribution {
+  occurrenceId: string;
+  originalCompletionDate: LocalDate | null;
+  pendingRedoDate: LocalDate | null;
+}
+
 export interface ProvisionalBridgeSummary {
   hasPendingBridge: boolean;
   provisionalDates: readonly LocalDate[];
   bridgedTotalIfResolvedPositive: number;
   earlierConfirmedSegment: StreakRun | null;
+  unresolvedWorkCorrectionAttributions: readonly UnresolvedWorkCorrectionAttribution[];
 }
 
 export interface CommonStreakProjection {
@@ -77,38 +106,50 @@ export interface CommonStreakProjection {
   provisionalBridge: ProvisionalBridgeSummary;
 }
 
-function getProvisionalCandidateDates(fact: StreakOccurrenceFact): LocalDate[] {
+interface ProvisionalResolution {
+  provisionalDate: LocalDate | null;
+  unresolvedWorkCorrection: UnresolvedWorkCorrectionAttribution | null;
+}
+
+function getProvisionalCandidate(fact: StreakOccurrenceFact): ProvisionalResolution {
   if (fact.category !== "COMMON" || !fact.isUnresolved || fact.finalOutcome !== "UNFINALIZED") {
-    return [];
+    return { provisionalDate: null, unresolvedWorkCorrection: null };
   }
   if (fact.redoPurpose === "WORK_CORRECTION") {
     if (fact.acceptedRedoClaim === "FULL" && fact.acceptedRedoCompletionDate) {
-      return [fact.acceptedRedoCompletionDate];
+      return { provisionalDate: fact.acceptedRedoCompletionDate, unresolvedWorkCorrection: null };
     }
-    // Unresolved WORK_CORRECTION redo: show both original/redo target dates as unresolved if applicable,
-    // without granting confirmed credit to either (ED-13).
-    const dates: LocalDate[] = [];
-    if (fact.acceptedOriginalClaim === "FULL" && fact.acceptedOriginalCompletionDate) {
-      dates.push(fact.acceptedOriginalCompletionDate);
-    }
-    if (fact.pendingWorkCorrectionRedoDate && !dates.includes(fact.pendingWorkCorrectionRedoDate)) {
-      dates.push(fact.pendingWorkCorrectionRedoDate);
-    }
-    return dates;
+    // ED-13: An unresolved later one-off WORK_CORRECTION redo must NEVER provisionally promise both dates.
+    // Surface the unresolved original-vs-redo attribution separately while attributing at most one date
+    // (the already-accepted original FULL completion date, if any).
+    const origDate =
+      fact.acceptedOriginalClaim === "FULL" ? fact.acceptedOriginalCompletionDate : null;
+    const pendingRedoDate = fact.pendingWorkCorrectionRedoDate ?? null;
+    const hasDistinctDates =
+      origDate !== null && pendingRedoDate !== null && origDate !== pendingRedoDate;
+    return {
+      provisionalDate: origDate,
+      unresolvedWorkCorrection: hasDistinctDates
+        ? {
+            occurrenceId: fact.occurrenceId,
+            originalCompletionDate: origDate,
+            pendingRedoDate,
+          }
+        : null,
+    };
   }
 
   if (fact.redoPurpose === "EVIDENCE_ONLY") {
-    if (fact.acceptedOriginalCompletionDate && fact.acceptedOriginalClaim === "FULL") {
-      return [fact.acceptedOriginalCompletionDate];
+    if (fact.acceptedOriginalClaim === "FULL" && fact.acceptedOriginalCompletionDate) {
+      return { provisionalDate: fact.acceptedOriginalCompletionDate, unresolvedWorkCorrection: null };
     }
-    return [];
+    return { provisionalDate: null, unresolvedWorkCorrection: null };
   }
 
-  // Original unresolved submission: only FULL claim is a plausible full-approval candidate (AC-090).
   if (fact.acceptedOriginalClaim === "FULL" && fact.acceptedOriginalCompletionDate) {
-    return [fact.acceptedOriginalCompletionDate];
+    return { provisionalDate: fact.acceptedOriginalCompletionDate, unresolvedWorkCorrection: null };
   }
-  return [];
+  return { provisionalDate: null, unresolvedWorkCorrection: null };
 }
 
 /**
@@ -127,6 +168,7 @@ export function computeCommonStreak(params: {
 
   const qualifiedSet = new Set<LocalDate>();
   const provisionalSet = new Set<LocalDate>();
+  const unresolvedWorkCorrectionAttributions: UnresolvedWorkCorrectionAttribution[] = [];
 
   for (const occ of params.occurrences) {
     const attrDate = resolveStreakAttributionDate(occ);
@@ -134,8 +176,12 @@ export function computeCommonStreak(params: {
       qualifiedSet.add(attrDate);
       continue;
     }
-    for (const pDate of getProvisionalCandidateDates(occ)) {
-      provisionalSet.add(pDate);
+    const cand = getProvisionalCandidate(occ);
+    if (cand.provisionalDate !== null) {
+      provisionalSet.add(cand.provisionalDate);
+    }
+    if (cand.unresolvedWorkCorrection !== null) {
+      unresolvedWorkCorrectionAttributions.push(cand.unresolvedWorkCorrection);
     }
   }
 
@@ -193,7 +239,6 @@ export function computeCommonStreak(params: {
     }
   }
 
-  // Detect provisional bridge immediately before the confirmed suffix (or ending at yesterday if yesterday is PROVISIONAL).
   const bridgeCheckEndIdx =
     currentConfirmedRun !== null
       ? anchorIdx - currentConfirmedStreak
@@ -242,6 +287,7 @@ export function computeCommonStreak(params: {
       provisionalDates: provisionalDatesReversed.reverse(),
       bridgedTotalIfResolvedPositive,
       earlierConfirmedSegment,
+      unresolvedWorkCorrectionAttributions,
     },
   };
 }

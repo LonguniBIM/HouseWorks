@@ -253,25 +253,26 @@ export function derivePeriodBaseline(
 }
 
 /**
- * ED-05 / A17 guard: checks the occurrence's ORIGINAL period baseline.
+ * ED-05 / A17 guard: always checks the occurrence's ORIGINAL period baseline,
+ * even when the current calendar period is NO_BUDGET.
  * NO_BUDGET blocks new own-period original starts while preserving prior-period delayed reviews
  * and valid later-date one-off redos belonging to an earlier FROZEN_READY period.
  */
 export function canExecuteOccurrenceInPeriod(params: {
-  originalPeriodBaseline: PeriodBaseline;
-  isPriorPeriodAction: boolean;
+  occurrenceOriginalPeriodBaseline: PeriodBaseline;
+  currentCalendarPeriodBaseline?: PeriodBaseline;
 }): { allowed: boolean; reason?: string } {
-  if (params.originalPeriodBaseline.status === "FROZEN_READY") {
+  const { occurrenceOriginalPeriodBaseline, currentCalendarPeriodBaseline } = params;
+  if (occurrenceOriginalPeriodBaseline.status === "FROZEN_READY") {
     return { allowed: true };
   }
-  if (params.isPriorPeriodAction) {
-    return {
-      allowed: false,
-      reason: "NO_BUDGET: original period also has zero baseline",
-    };
-  }
+  const isPrior =
+    currentCalendarPeriodBaseline !== undefined &&
+    currentCalendarPeriodBaseline.periodId !== occurrenceOriginalPeriodBaseline.periodId;
   return {
     allowed: false,
-    reason: "NO_BUDGET: positive original-period plan required before activating own-period original execution",
+    reason: isPrior
+      ? "NO_BUDGET: original period also has zero baseline"
+      : "NO_BUDGET: positive original-period plan required before activating own-period original execution",
   };
 }

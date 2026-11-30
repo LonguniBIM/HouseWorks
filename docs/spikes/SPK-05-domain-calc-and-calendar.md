@@ -17,14 +17,14 @@
    - Four-month periods (`Sep 1–Dec 31`, `Jan 1–Apr 30` leap-aware, `May 1–Aug 31`) clip the first participation period to `participationStartDate` with zero prehistory (`AC-074`) and yield explicit `NO_BUDGET` when `S_k = 0`, blocking new own-period original starts while preserving prior-period reviews/one-off redos under their original positive baselines (`ED-05`, `A17`).
 
 3. **Household IANA Calendar & Strict `<` Cutoffs (`calendar.ts`)**:
-   - Uses `Intl.DateTimeFormat(..., { timeZone })` exclusively to convert UTC millisecond instants and resolve `[midnight, nextMidnight)` windows (verified 23h spring-forward and 25h fall-back days in `America/New_York`).
-   - Explicitly throws `NONEXISTENT_WALL_TIME` on spring-forward gaps and `AMBIGUOUS_WALL_TIME` on fall-back overlaps unless disambiguated (`ED-01`, `AC-117`).
+   - Uses `Intl.DateTimeFormat(..., { timeZone })` exclusively to convert UTC millisecond instants and resolve `[midnight, nextMidnight)` windows (verified 23h spring-forward and 25h fall-back days in `America/New_York`, plus 00:00 midnight-DST transitions in `America/Santiago`).
+   - Explicitly throws `NONEXISTENT_WALL_TIME` on spring-forward gaps and `AMBIGUOUS_WALL_TIME` on fall-back overlaps unless disambiguated (`ED-01`, `AC-117`), while `resolveDayStartUtcMs` advances past nonexistent `00:00` local midnights cleanly.
    - Enforces strict `<` (`c < min(s + d, h)` and `c < x`) so exact cutoff equality is marked late / rejected (`ED-02`, `AC-116`).
 
 4. **Four Badges, Strict Daily Streak & Coverage (`badges.ts`, `streaks.ts`, `coverage.ts`, `metrics.ts`)**:
-   - Four cumulative badges (`100 / 50 / 50 / 5`, `n * base`, single occurrence count, `ED-19` Persistence rule).
-   - Daily `COMMON` streak follows strict `QUALIFIED > PROVISIONAL > OPEN / NONQUALIFYING_CLOSED` precedence (`ED-13`), separates provisional bridges from confirmed runs (`AC-122`), handles `WORK_CORRECTION` vs `EVIDENCE_ONLY` date attribution (`A16`), and recomputes chains on rejection (`AC-096`).
-   - `evaluateCommonCoverage` checks 28 local dates plus future gaps/expiries beyond day 28 (`ED-15`, `AC-099`), and `computeDashboardMetrics` preserves exact `ED-14` denominators with `"N/A"` on empty denominators.
+   - Four cumulative badges (`100 / 50 / 50 / 5`, `n * base`, single occurrence count, `ED-19` Persistence rule), failing closed on conflicting duplicate facts.
+   - Daily `COMMON` streak follows strict `QUALIFIED > PROVISIONAL > OPEN / NONQUALIFYING_CLOSED` precedence (`ED-13`), separates provisional bridges from confirmed runs (`AC-122`), handles `WORK_CORRECTION` vs `EVIDENCE_ONLY` date attribution (`A16`), surfaces unresolved `WORK_CORRECTION` attribution without promising two days (`ED-13`), and recomputes chains on rejection (`AC-096`).
+   - `evaluateCommonCoverage` checks 28 local dates plus interval-breakpoint future gaps/expiries across arbitrary validity horizons (`ED-15`, `A18`, `AC-099`), reporting `gapRestoredLater` strictly when a later recurring rule covers the gap weekday, and `computeDashboardMetrics` preserves exact `ED-14` denominators with `"N/A"` on empty denominators.
 
 ## 2. Verification Summary
 

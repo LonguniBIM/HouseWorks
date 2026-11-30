@@ -37,7 +37,7 @@ export type BadgeSummary = Record<CoreBadgeId, BadgeProgress>;
  * Counts each unique occurrenceId at most once.
  */
 export function computeBadges(occurrences: readonly BadgeCandidateOccurrence[]): BadgeSummary {
-  const seen = new Set<string>();
+  const seen = new Map<string, BadgeCandidateOccurrence>();
   const counts: Record<CoreBadgeId, number> = {
     DILIGENCE: 0,
     ON_TIME: 0,
@@ -46,10 +46,20 @@ export function computeBadges(occurrences: readonly BadgeCandidateOccurrence[]):
   };
 
   for (const occ of occurrences) {
-    if (seen.has(occ.occurrenceId)) {
+    const existing = seen.get(occ.occurrenceId);
+    if (existing) {
+      if (
+        existing.finalOutcome !== occ.finalOutcome ||
+        existing.category !== occ.category ||
+        existing.isRawOnTime !== occ.isRawOnTime ||
+        existing.hasRedoRequested !== occ.hasRedoRequested ||
+        existing.hasAcceptedRedo !== occ.hasAcceptedRedo
+      ) {
+        throw new Error(`Conflicting duplicate occurrence fact for ${occ.occurrenceId}`);
+      }
       continue;
     }
-    seen.add(occ.occurrenceId);
+    seen.set(occ.occurrenceId, occ);
 
     if (occ.finalOutcome !== "APPROVED_FULL") {
       continue;

@@ -1,5 +1,4 @@
 import {
-  addDaysLocalDate,
   fromEpochDayIndex,
   getIsoWeekday,
   toEpochDayIndex,
@@ -42,17 +41,15 @@ export const COVERAGE_ADVISORY_REMINDER =
 
 /**
  * Evaluate per-child COMMON schedule coverage across the next 28 dates plus
- * any known future gap/expiry even beyond the 28-day display horizon (D12, ED-15, A18, AC-097..AC-100).
+ * any known future gap/expiry across arbitrary validity intervals (D12, ED-15, A18, AC-097..AC-100).
  */
 export function evaluateCommonCoverage(params: {
   childProfileId: string;
   fromLocalDate: LocalDate;
   schedules: readonly CoverageScheduleRule[];
   horizonDays?: number;
-  maxLookaheadDays?: number;
 }): CommonCoverageReport {
   const horizonDays = params.horizonDays ?? 28;
-  const maxLookaheadDays = params.maxLookaheadDays ?? 730;
   if (!Number.isInteger(horizonDays) || horizonDays < 1) {
     throw new Error(`horizonDays must be integer >= 1, got ${horizonDays}`);
   }
@@ -61,32 +58,27 @@ export function evaluateCommonCoverage(params: {
     (s) => s.childProfileId === params.childProfileId && s.category === "COMMON",
   );
 
+  const parsedRules = commonRules.map((rule) => ({
+    rule,
+    startIdx: toEpochDayIndex(rule.validityStartDate),
+    endIdx: toEpochDayIndex(rule.validityEndDate),
+  }));
+
   const fromIdx = toEpochDayIndex(params.fromLocalDate);
-  let maxValidityEndIdx = fromIdx + horizonDays - 1;
-  for (const rule of commonRules) {
-    const endIdx = toEpochDayIndex(rule.validityEndDate);
-    if (endIdx + 1 > maxValidityEndIdx) {
-      maxValidityEndIdx = endIdx + 1;
-    }
-  }
-  const scanEndIdx = Math.min(maxValidityEndIdx, fromIdx + maxLookaheadDays);
 
   const checkDate = (dayIdx: number, date: LocalDate): CoverageDayStatus => {
     const isoWeekday = getIsoWeekday(date);
     let coveredByRecurring = false;
     let coveredByOneOff = false;
-    for (const rule of commonRules) {
-      if (
-        dayIdx < toEpochDayIndex(rule.validityStartDate) ||
-        dayIdx > toEpochDayIndex(rule.validityEndDate)
-      ) {
+    for (const entry of parsedRules) {
+      if (dayIdx < entry.startIdx || dayIdx > entry.endIdx) {
         continue;
       }
-      if (rule.kind === "DAILY") {
+      if (entry.rule.kind === "DAILY") {
         coveredByRecurring = true;
-      } else if (rule.kind === "WEEKLY" && rule.weekdays?.includes(isoWeekday)) {
+      } else if (entry.rule.kind === "WEEKLY" && entry.rule.weekdays?.includes(isoWeekday)) {
         coveredByRecurring = true;
-      } else if (rule.kind === "ONE_OFF" && rule.validityStartDate === date) {
+      } else if (entry.rule.kind === "ONE_OFF" && entry.rule.validityStartDate === date) {
         coveredByOneOff = true;
       }
     }
@@ -107,19 +99,16 @@ export function evaluateCommonCoverage(params: {
 
   // Recurring weekday check at fromLocalDate (separating one-offs from recurring weekly coverage, AC-100)
   const coveredWeekdays = new Set<number>();
-  for (const rule of commonRules) {
-    if (
-      fromIdx < toEpochDayIndex(rule.validityStartDate) ||
-      fromIdx > toEpochDayIndex(rule.validityEndDate)
-    ) {
+  for (const entry of parsedRules) {
+    if (fromIdx < entry.startIdx || fromIdx > entry.endIdx) {
       continue;
     }
-    if (rule.kind === "DAILY") {
+    if (entry.rule.kind === "DAILY") {
       for (const wd of [1, 2, 3, 4, 5, 6, 7] as const) {
         coveredWeekdays.add(wd);
       }
-    } else if (rule.kind === "WEEKLY" && rule.weekdays) {
-      for (const wd of rule.weekdays) {
+    } else if (entry.rule.kind === "WEEKLY" && entry.rule.weekdays) {
+      for (const wd of entry.rule.weekdays) {
         coveredWeekdays.add(wd);
       }
     }
@@ -128,35 +117,81 @@ export function evaluateCommonCoverage(params: {
     (wd) => !coveredWeekdays.has(wd),
   );
 
-  // Scan forward through scanEndIdx for the next uncovered date (even beyond 28 days, AC-099)
+  // Interval-breakpoint scan across all rule validity start/end boundaries (no finite day cap, SI-03)
+  const breakpointSet = new Set<number>([fromIdx]);
+  let maxEndIdx = fromIdx;
+  for (const entry of parsedRules) {
+    if (entry.startIdx > fromIdx) {
+      breakpointSet.add(entry.startIdx);
+    }
+    const afterEnd = entry.endIdx + 1;
+    if (afterEnd > fromIdx) {
+      breakpointSet.add(afterEnd);
+    }
+    if (entry.endIdx > maxEndIdx) {
+      maxEndIdx = entry.endIdx;
+    }
+  }
+  if (parsedRules.length === 0) {
+    breakpointSet.add(fromIdx + 1);
+  } else {
+    breakpointSet.add(maxEndIdx + 8);
+  }
+  const breakpoints = Array.from(breakpointSet).sort((a, b) => a - b);
+
   let nextKnownGapDate: LocalDate | null = null;
   let gapIdx = -1;
-  for (let idx = fromIdx; idx <= scanEndIdx; idx += 1) {
-    const status = checkDate(idx, fromEpochDayIndex(idx));
-    if (!status.isCovered) {
-      nextKnownGapDate = status.date;
-      gapIdx = idx;
+  let gapWeekday: (1 | 2 | 3 | 4 | 5 | 6 | 7) | null = null;
+
+  for (let b = 0; b < breakpoints.length - 1; b += 1) {
+    const segStart = breakpoints[b];
+    const nextBp = breakpoints[b + 1];
+    if (segStart === undefined || nextBp === undefined) {
+      continue;
+    }
+    const segEnd = nextBp - 1;
+    if (segEnd < segStart) {
+      continue;
+    }
+    const probeEnd = Math.min(segEnd, segStart + 6);
+    for (let idx = segStart; idx <= probeEnd; idx += 1) {
+      const status = checkDate(idx, fromEpochDayIndex(idx));
+      if (!status.isCovered) {
+        nextKnownGapDate = status.date;
+        gapIdx = idx;
+        gapWeekday = status.isoWeekday;
+        break;
+      }
+    }
+    if (nextKnownGapDate !== null) {
       break;
     }
   }
 
+  // Determine whether any later recurring schedule restores coverage for the gap's weekday (P1-F3)
   let gapRestoredLater = false;
-  if (gapIdx !== -1) {
-    for (let idx = gapIdx + 1; idx <= scanEndIdx; idx += 1) {
-      if (checkDate(idx, fromEpochDayIndex(idx)).coveredByRecurring) {
-        gapRestoredLater = true;
-        break;
+  if (gapIdx !== -1 && gapWeekday !== null) {
+    for (const entry of parsedRules) {
+      if (entry.endIdx <= gapIdx) {
+        continue;
       }
-    }
-  }
-
-  // If no schedules cover past scanEndIdx and no gap was found inside scanEndIdx, check one day after last validityEnd
-  if (nextKnownGapDate === null) {
-    const dayAfterAll = addDaysLocalDate(fromEpochDayIndex(scanEndIdx), 1);
-    const afterIdx = toEpochDayIndex(dayAfterAll);
-    if (!checkDate(afterIdx, dayAfterAll).isCovered) {
-      nextKnownGapDate = dayAfterAll;
-      gapRestoredLater = false;
+      if (entry.rule.kind === "ONE_OFF") {
+        continue;
+      }
+      const ruleCoversGapWeekday =
+        entry.rule.kind === "DAILY" ||
+        (entry.rule.kind === "WEEKLY" && (entry.rule.weekdays?.includes(gapWeekday) ?? false));
+      if (!ruleCoversGapWeekday) {
+        continue;
+      }
+      // Must actually take effect after the gap date
+      if (entry.startIdx > gapIdx || (entry.startIdx <= gapIdx && entry.endIdx > gapIdx + 6)) {
+        // Only restored if it starts after the gap (a rule already active at gapIdx couldn't cover gapWeekday)
+        if (entry.startIdx > gapIdx) {
+          gapRestoredLater = true;
+          break;
+        }
+      }
     }
   }
 

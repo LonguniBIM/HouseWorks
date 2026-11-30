@@ -55,14 +55,14 @@ export function computeNormalizedU(contributions: readonly PeriodProgressionInpu
     if (item.awardedPointsMicro < 0n) {
       throw new Error(`Period ${item.periodId} awardedPointsMicro cannot be negative`);
     }
-    if (item.plannedTotalMicroS <= 0n) {
-      throw new Error(`Period ${item.periodId} S_k must be > 0 (NO_BUDGET periods cannot contribute)`);
-    }
     if (!Number.isInteger(item.eligibleDaysCountD) || item.eligibleDaysCountD <= 0) {
       throw new Error(`Period ${item.periodId} D_k must be integer > 0`);
     }
     if (item.awardedPointsMicro === 0n) {
       continue;
+    }
+    if (item.plannedTotalMicroS <= 0n) {
+      throw new Error(`Period ${item.periodId} S_k must be > 0 (NO_BUDGET periods cannot contribute awards)`);
     }
     const term = rational(
       item.awardedPointsMicro * BigInt(item.eligibleDaysCountD),
@@ -98,13 +98,17 @@ export function resolveLevel(totalU: Rational): LevelResolution {
   if (compareRational(totalU, l10Threshold) >= 0) {
     const excess = subRational(totalU, l10Threshold);
     const stepsAbove10 = floorRational(divRational(excess, rational(30n, 1n)));
-    level = 10 + Number(stepsAbove10);
-    while (compareRational(totalU, rational(levelThreshold(level + 1), 1n)) >= 0) {
-      level += 1;
+    let levelBig = 10n + stepsAbove10;
+    while (compareRational(totalU, rational(98n + 30n * (levelBig + 1n - 10n), 1n)) >= 0) {
+      levelBig += 1n;
     }
-    while (level > 10 && compareRational(totalU, rational(levelThreshold(level), 1n)) < 0) {
-      level -= 1;
+    while (levelBig > 10n && compareRational(totalU, rational(98n + 30n * (levelBig - 10n), 1n)) < 0) {
+      levelBig -= 1n;
     }
+    if (levelBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`Resolved level ${levelBig.toString()} exceeds MAX_SAFE_INTEGER`);
+    }
+    level = Number(levelBig);
   } else {
     for (let candidate = 10; candidate >= 1; candidate -= 1) {
       if (compareRational(totalU, rational(levelThreshold(candidate), 1n)) >= 0) {

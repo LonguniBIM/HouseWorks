@@ -168,16 +168,11 @@ export function floorRational(r: Rational): bigint {
 export function formatRationalTwoDecimals(r: Rational): string {
   const sign = r.num < 0n ? "-" : "";
   const absNum = absBigInt(r.num);
-  const scaledTimes2 = absNum * 200n;
-  const quotient = scaledTimes2 / r.den;
-  const rem = scaledTimes2 % r.den;
-  // Half-up: round up when 2 * remainder >= denominator -> (absNum * 100 / den) fractional half
+  // Half-up: round up when 2 * remainder >= denominator
   const scaled100 = absNum * 100n;
   const baseCents = scaled100 / r.den;
   const rem100 = scaled100 % r.den;
   const roundedCents = rem100 * 2n >= r.den ? baseCents + 1n : baseCents;
-  void quotient;
-  void rem;
 
   const whole = roundedCents / 100n;
   const frac = (roundedCents % 100n).toString().padStart(2, "0");

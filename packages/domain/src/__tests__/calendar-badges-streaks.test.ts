@@ -19,17 +19,14 @@ describe("SPK-05 Household IANA DST calendar & strict < cutoffs (ED-01, ED-02, A
   const nyZone = "America/New_York";
 
   it("rejects nonexistent spring-forward and ambiguous fall-back wall times and measures 23h/25h days", () => {
-    // 2026-03-08 02:30:00 does not exist in America/New_York
-    expect(() =>
-      resolveLocalWallTimeToUtcMs("2026-03-08", "02:30:00", nyZone),
-    ).toThrow(CalendarWallTimeError);
     try {
       resolveLocalWallTimeToUtcMs("2026-03-08", "02:30:00", nyZone);
+      throw new Error("Expected NONEXISTENT_WALL_TIME");
     } catch (err) {
+      expect(err).toBeInstanceOf(CalendarWallTimeError);
       expect((err as CalendarWallTimeError).code).toBe("NONEXISTENT_WALL_TIME");
     }
 
-    // 2026-11-01 01:30:00 occurs twice unless disambiguated
     try {
       resolveLocalWallTimeToUtcMs("2026-11-01", "01:30:00", nyZone);
       throw new Error("Expected AMBIGUOUS_WALL_TIME");
@@ -40,11 +37,20 @@ describe("SPK-05 Household IANA DST calendar & strict < cutoffs (ED-01, ED-02, A
     const later = resolveLocalWallTimeToUtcMs("2026-11-01", "01:30:00", nyZone, "later");
     expect(later - earlier).toBe(3_600_000);
 
-    // Day windows: 23h on spring-forward, 25h on fall-back, 24h normal
     const springDay = getLocalDayWindow("2026-03-08", nyZone);
     expect(springDay.durationMs).toBe(23 * 3_600_000);
     const fallDay = getLocalDayWindow("2026-11-01", nyZone);
     expect(fallDay.durationMs).toBe(25 * 3_600_000);
+
+    // Midnight-DST transition zone (America/Santiago skips 00:00 -> 01:00 on 2026-09-06)
+    const santiagoDstDay = getLocalDayWindow("2026-09-06", "America/Santiago");
+    expect(santiagoDstDay.durationMs).toBe(23 * 3_600_000);
+    expect(toLocalDate(santiagoDstDay.startMs, "America/Santiago")).toBe("2026-09-06");
+    expect(toLocalDate(santiagoDstDay.startMs - 1, "America/Santiago")).toBe("2026-09-05");
+
+    const santiagoPrevDay = getLocalDayWindow("2026-09-05", "America/Santiago");
+    expect(santiagoPrevDay.endMs).toBe(santiagoDstDay.startMs);
+    expect(santiagoPrevDay.durationMs).toBe(24 * 3_600_000);
 
     // UTC instant near midnight resolves to NY local date, independent of host UTC date
     const utc2026Sep15_0200 = Date.UTC(2026, 8, 15, 2, 0, 0, 0); // 22:00 EDT on 2026-09-14
@@ -53,11 +59,10 @@ describe("SPK-05 Household IANA DST calendar & strict < cutoffs (ED-01, ED-02, A
 
   it("enforces strict < for effective on-time boundary min(s+d, h) and day close x (A03, A05, AC-116)", () => {
     const startMs = Date.UTC(2026, 8, 15, 21, 45, 0); // 17:45 EDT
-    const durationMs = 30 * 60_000; // s + d = 18:15 EDT
-    const deadlineMs = Date.UTC(2026, 8, 15, 22, 0, 0); // h = 18:00 EDT (earlier!)
-    const dayCloseMs = Date.UTC(2026, 8, 16, 4, 0, 0); // 00:00 EDT next day
+    const durationMs = 30 * 60_000;
+    const deadlineMs = Date.UTC(2026, 8, 15, 22, 0, 0);
+    const dayCloseMs = Date.UTC(2026, 8, 16, 4, 0, 0);
 
-    // Strictly before min(s+d, h) -> timely
     const oneMsEarly = evaluateAttemptTiming({
       startMs,
       durationMs,
@@ -69,7 +74,6 @@ describe("SPK-05 Household IANA DST calendar & strict < cutoffs (ED-01, ED-02, A
     expect(oneMsEarly.isTimely).toBe(true);
     expect(oneMsEarly.isWithinExecutionDay).toBe(true);
 
-    // Equality at deadline is late (strict <)
     const exactDeadline = evaluateAttemptTiming({
       startMs,
       durationMs,
@@ -80,7 +84,6 @@ describe("SPK-05 Household IANA DST calendar & strict < cutoffs (ED-01, ED-02, A
     expect(exactDeadline.isTimely).toBe(false);
     expect(exactDeadline.isWithinExecutionDay).toBe(true);
 
-    // Equality at day close is rejected (strict <)
     const exactDayClose = evaluateAttemptTiming({
       startMs,
       durationMs,
@@ -93,52 +96,84 @@ describe("SPK-05 Household IANA DST calendar & strict < cutoffs (ED-01, ED-02, A
 });
 
 describe("SPK-05 Core 4 badges (D11, ED-18, ED-19, AC-080..AC-085)", () => {
-  it("computes cumulative n*base tiers, single occurrence credit, and Persistence rules", () => {
-    const occurrences: BadgeCandidateOccurrence[] = [];
+  it("verifies exact tier boundaries across 100/50/50/5 bases and rejects conflicting duplicates", () => {
+    const makeList = (count: number, opts?: Partial<BadgeCandidateOccurrence>): BadgeCandidateOccurrence[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        occurrenceId: `${opts?.category ?? "PERSONAL"}-${opts?.hasAcceptedRedo ? "r" : "o"}-${idx}`,
+        category: opts?.category ?? "PERSONAL",
+        finalOutcome: opts?.finalOutcome ?? "APPROVED_FULL",
+        isRawOnTime: opts?.isRawOnTime ?? true,
+        hasRedoRequested: opts?.hasRedoRequested ?? false,
+        hasAcceptedRedo: opts?.hasAcceptedRedo ?? false,
+      }));
 
-    // 100 Diligence: 50 on-time PERSONAL + 50 COMMON (5 of which are accepted EVIDENCE_ONLY/WORK_CORRECTION redos, 45 on-time)
-    for (let i = 1; i <= 50; i += 1) {
-      occurrences.push({
-        occurrenceId: `pers-${i}`,
-        category: "PERSONAL",
-        finalOutcome: "APPROVED_FULL",
-        isRawOnTime: true,
-        hasRedoRequested: false,
-        hasAcceptedRedo: false,
-      });
-    }
-    for (let i = 1; i <= 45; i += 1) {
-      occurrences.push({
-        occurrenceId: `comm-ot-${i}`,
-        category: "COMMON",
-        finalOutcome: "APPROVED_FULL",
-        isRawOnTime: true,
-        hasRedoRequested: false,
-        hasAcceptedRedo: false,
-      });
-    }
-    for (let i = 1; i <= 5; i += 1) {
-      occurrences.push({
-        occurrenceId: `comm-redo-${i}`,
-        category: "COMMON",
-        finalOutcome: "APPROVED_FULL",
-        isRawOnTime: false,
-        hasRedoRequested: true,
-        hasAcceptedRedo: true,
-      });
-    }
+    // AC-080 Diligence: 99 -> 0, 100 -> 1, 199 -> 1, 200 -> 2, 299 -> 2, 300 -> 3
+    expect(computeBadges(makeList(99)).DILIGENCE.tier).toBe(0);
+    expect(computeBadges(makeList(100)).DILIGENCE.tier).toBe(1);
+    expect(computeBadges(makeList(199)).DILIGENCE.tier).toBe(1);
+    expect(computeBadges(makeList(200)).DILIGENCE.tier).toBe(2);
+    expect(computeBadges(makeList(299)).DILIGENCE.tier).toBe(2);
+    expect(computeBadges(makeList(300)).DILIGENCE.tier).toBe(3);
 
-    // Add duplicate occurrenceId (must not double-count), accepted incomplete (excluded),
-    // and requested-but-failed redo (excluded from Persistence)
-    occurrences.push(
-      {
-        occurrenceId: "comm-redo-1",
-        category: "COMMON",
-        finalOutcome: "APPROVED_FULL",
-        isRawOnTime: false,
-        hasRedoRequested: true,
-        hasAcceptedRedo: true,
-      },
+    // AC-081 On-time & AC-082 Household helper: 49 -> 0, 50 -> 1, 99 -> 1, 100 -> 2
+    expect(computeBadges(makeList(49, { category: "COMMON" })).ON_TIME.tier).toBe(0);
+    expect(computeBadges(makeList(50, { category: "COMMON" })).ON_TIME.tier).toBe(1);
+    expect(computeBadges(makeList(99, { category: "COMMON" })).HOUSEHOLD_HELPER.tier).toBe(1);
+    expect(computeBadges(makeList(100, { category: "COMMON" })).HOUSEHOLD_HELPER.tier).toBe(2);
+
+    // AC-083 Persistence: 4 -> 0, 5 -> 1, 9 -> 1, 10 -> 2
+    expect(
+      computeBadges(makeList(4, { isRawOnTime: false, hasRedoRequested: true, hasAcceptedRedo: true }))
+        .PERSISTENCE.tier,
+    ).toBe(0);
+    expect(
+      computeBadges(makeList(5, { isRawOnTime: false, hasRedoRequested: true, hasAcceptedRedo: true }))
+        .PERSISTENCE.tier,
+    ).toBe(1);
+    expect(
+      computeBadges(makeList(9, { isRawOnTime: false, hasRedoRequested: true, hasAcceptedRedo: true }))
+        .PERSISTENCE.tier,
+    ).toBe(1);
+    expect(
+      computeBadges(makeList(10, { isRawOnTime: false, hasRedoRequested: true, hasAcceptedRedo: true }))
+        .PERSISTENCE.tier,
+    ).toBe(2);
+
+    // Conflicting duplicate occurrenceId fails closed
+    expect(() =>
+      computeBadges([
+        {
+          occurrenceId: "dup-1",
+          category: "COMMON",
+          finalOutcome: "UNFINALIZED",
+          isRawOnTime: true,
+          hasRedoRequested: false,
+          hasAcceptedRedo: false,
+        },
+        {
+          occurrenceId: "dup-1",
+          category: "COMMON",
+          finalOutcome: "APPROVED_FULL",
+          isRawOnTime: true,
+          hasRedoRequested: false,
+          hasAcceptedRedo: false,
+        },
+      ]),
+    ).toThrow(/Conflicting duplicate/);
+  });
+
+  it("excludes incomplete and failed-redo entries while counting unique occurrences once (A08, ED-19)", () => {
+    const baseOcc: BadgeCandidateOccurrence = {
+      occurrenceId: "comm-redo-1",
+      category: "COMMON",
+      finalOutcome: "APPROVED_FULL",
+      isRawOnTime: false,
+      hasRedoRequested: true,
+      hasAcceptedRedo: true,
+    };
+    const badges = computeBadges([
+      baseOcc,
+      baseOcc, // exact replay deduplicated
       {
         occurrenceId: "incomplete-1",
         category: "COMMON",
@@ -155,23 +190,12 @@ describe("SPK-05 Core 4 badges (D11, ED-18, ED-19, AC-080..AC-085)", () => {
         hasRedoRequested: true,
         hasAcceptedRedo: false,
       },
-    );
+    ]);
 
-    const badges = computeBadges(occurrences);
-    expect(badges.DILIGENCE.count).toBe(101);
-    expect(badges.DILIGENCE.tier).toBe(1);
-    expect(badges.DILIGENCE.nextTierTarget).toBe(200);
-
-    expect(badges.ON_TIME.count).toBe(95);
-    expect(badges.ON_TIME.tier).toBe(1);
-    expect(badges.ON_TIME.nextTierTarget).toBe(100);
-
-    expect(badges.HOUSEHOLD_HELPER.count).toBe(50);
-    expect(badges.HOUSEHOLD_HELPER.tier).toBe(1);
-
-    expect(badges.PERSISTENCE.count).toBe(5);
-    expect(badges.PERSISTENCE.tier).toBe(1);
-    expect(badges.PERSISTENCE.nextTierTarget).toBe(10);
+    expect(badges.DILIGENCE.count).toBe(2);
+    expect(badges.ON_TIME.count).toBe(0);
+    expect(badges.HOUSEHOLD_HELPER.count).toBe(1);
+    expect(badges.PERSISTENCE.count).toBe(1);
   });
 });
 
@@ -206,7 +230,7 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
     };
   }
 
-  it("matches the AC-122 deterministic streak bridge fixture (3Q + 1P + 2Q -> best=3, current=2)", () => {
+  it("matches AC-122 deterministic bridge (today OPEN & today PROVISIONAL), AC-096 both halves, and yesterday PROVISIONAL", () => {
     const facts: StreakOccurrenceFact[] = [
       makeCommonQualified("q1", "2026-09-01"),
       makeCommonQualified("q2", "2026-09-02"),
@@ -216,6 +240,7 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
       makeCommonQualified("q6", "2026-09-06"),
     ];
 
+    // Today = 2026-09-07 OPEN
     const openToday = computeCommonStreak({
       participationStartDate: "2026-09-01",
       todayLocalDate: "2026-09-07",
@@ -228,7 +253,28 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
     expect(openToday.provisionalBridge.earlierConfirmedSegment?.length).toBe(3);
     expect(openToday.provisionalBridge.bridgedTotalIfResolvedPositive).toBe(6);
 
-    // AC-096: if p4 is rejected, chain recomputes around NONQUALIFYING_CLOSED 2026-09-04
+    // Today = 2026-09-07 PROVISIONAL -> same confirmed best=3, current=2
+    const provToday = computeCommonStreak({
+      participationStartDate: "2026-09-01",
+      todayLocalDate: "2026-09-07",
+      occurrences: [...facts, makeCommonProvisional("p7", "2026-09-07")],
+    });
+    expect(provToday.days[6]?.state).toBe("PROVISIONAL");
+    expect(provToday.bestConfirmedStreak).toBe(3);
+    expect(provToday.currentConfirmedStreak).toBe(2);
+
+    // Yesterday = PROVISIONAL (2026-09-04 when today = 2026-09-05) -> currentConfirmedStreak=0, earlierConfirmedSegment=3
+    const yestProv = computeCommonStreak({
+      participationStartDate: "2026-09-01",
+      todayLocalDate: "2026-09-05",
+      occurrences: facts.slice(0, 4),
+    });
+    expect(yestProv.currentConfirmedStreak).toBe(0);
+    expect(yestProv.bestConfirmedStreak).toBe(3);
+    expect(yestProv.provisionalBridge.hasPendingBridge).toBe(true);
+    expect(yestProv.provisionalBridge.earlierConfirmedSegment?.length).toBe(3);
+
+    // AC-096 half 1: p4 rejected with no other qualifier -> 2026-09-04 becomes NONQUALIFYING_CLOSED
     const rejectedFacts = facts.map((f) =>
       f.occurrenceId === "p4"
         ? { ...f, isUnresolved: false, finalOutcome: "REJECTED" as const }
@@ -242,7 +288,91 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
     expect(recomputed.days[3]?.state).toBe("NONQUALIFYING_CLOSED");
     expect(recomputed.bestConfirmedStreak).toBe(3);
     expect(recomputed.currentConfirmedStreak).toBe(2);
-    expect(recomputed.provisionalBridge.hasPendingBridge).toBe(false);
+
+    // AC-096 half 2: p4 rejected, but another qualifier exists on 2026-09-04 -> merged 6-day confirmed run!
+    const withSecondQualifier = computeCommonStreak({
+      participationStartDate: "2026-09-01",
+      todayLocalDate: "2026-09-07",
+      occurrences: [...rejectedFacts, makeCommonQualified("q4-alt", "2026-09-04")],
+    });
+    expect(withSecondQualifier.days[3]?.state).toBe("QUALIFIED");
+    expect(withSecondQualifier.bestConfirmedStreak).toBe(6);
+    expect(withSecondQualifier.currentConfirmedStreak).toBe(6);
+  });
+
+  it("enforces AC-087 (3 COMMON = 1 day), AC-090 (UNFINISHED not provisional), and unresolved WORK_CORRECTION single-date limit", () => {
+    const sameDayThree = computeCommonStreak({
+      participationStartDate: "2026-09-01",
+      todayLocalDate: "2026-09-02",
+      occurrences: [
+        makeCommonQualified("c1", "2026-09-01"),
+        makeCommonQualified("c2", "2026-09-01"),
+        makeCommonQualified("c3", "2026-09-01"),
+        {
+          occurrenceId: "unfinished-prov",
+          category: "COMMON",
+          originalExecutionDate: "2026-09-02",
+          acceptedOriginalCompletionDate: "2026-09-02",
+          acceptedOriginalClaim: "UNFINISHED",
+          redoPurpose: null,
+          acceptedRedoCompletionDate: null,
+          acceptedRedoClaim: null,
+          isUnresolved: true,
+          finalOutcome: "UNFINALIZED",
+        },
+      ],
+    });
+    expect(sameDayThree.bestConfirmedStreak).toBe(1);
+    expect(sameDayThree.days[1]?.state).toBe("OPEN"); // UNFINISHED claim is NOT PROVISIONAL (AC-090)
+
+    // Unresolved later one-off WORK_CORRECTION redo must NOT promise both dates (P1-F1 / SI-02)
+    const wcFact: StreakOccurrenceFact = {
+      occurrenceId: "wc-pending",
+      category: "COMMON",
+      originalExecutionDate: "2026-12-31",
+      acceptedOriginalCompletionDate: "2026-12-31",
+      acceptedOriginalClaim: "FULL",
+      redoPurpose: "WORK_CORRECTION",
+      acceptedRedoCompletionDate: null,
+      acceptedRedoClaim: null,
+      isUnresolved: true,
+      pendingWorkCorrectionRedoDate: "2027-01-01",
+      finalOutcome: "UNFINALIZED",
+    };
+
+    // On 2027-01-01 (OPEN), only 2026-12-31 is PROVISIONAL (1 day), not 2027-01-01
+    const unresolvedWcOnJan1 = computeCommonStreak({
+      participationStartDate: "2026-12-30",
+      todayLocalDate: "2027-01-01",
+      occurrences: [makeCommonQualified("q-prev", "2026-12-30"), wcFact],
+    });
+    expect(unresolvedWcOnJan1.days.map((d) => [d.date, d.state])).toEqual([
+      ["2026-12-30", "QUALIFIED"],
+      ["2026-12-31", "PROVISIONAL"],
+      ["2027-01-01", "OPEN"],
+    ]);
+    expect(unresolvedWcOnJan1.provisionalBridge.provisionalDates).toEqual(["2026-12-31"]);
+    expect(unresolvedWcOnJan1.provisionalBridge.bridgedTotalIfResolvedPositive).toBe(2);
+    expect(unresolvedWcOnJan1.provisionalBridge.unresolvedWorkCorrectionAttributions).toEqual([
+      {
+        occurrenceId: "wc-pending",
+        originalCompletionDate: "2026-12-31",
+        pendingRedoDate: "2027-01-01",
+      },
+    ]);
+
+    // On 2027-01-02 (with 2027-01-01 closed without completion), 2027-01-01 is NONQUALIFYING_CLOSED (never PROVISIONAL)
+    const unresolvedWcOnJan2 = computeCommonStreak({
+      participationStartDate: "2026-12-30",
+      todayLocalDate: "2027-01-02",
+      occurrences: [makeCommonQualified("q-prev", "2026-12-30"), wcFact],
+    });
+    expect(unresolvedWcOnJan2.days.map((d) => [d.date, d.state])).toEqual([
+      ["2026-12-30", "QUALIFIED"],
+      ["2026-12-31", "PROVISIONAL"],
+      ["2027-01-01", "NONQUALIFYING_CLOSED"],
+      ["2027-01-02", "OPEN"],
+    ]);
   });
 
   it("attributes WORK_CORRECTION vs EVIDENCE_ONLY redo to the exact single day (A16, AC-094, AC-095)", () => {
@@ -286,8 +416,9 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
     ]);
   });
 
-  it("detects future COMMON coverage gaps beyond 28 days and separates one-offs (ED-15, AC-099, AC-100)", () => {
-    const report = evaluateCommonCoverage({
+  it("detects coverage gaps beyond 28d and >730d, distinguishes one-offs & children, and reports gapRestoredLater accurately", () => {
+    // Expired weekend schedule with NO replacement -> gapRestoredLater MUST be false (P1-F3)
+    const reportExpired = evaluateCommonCoverage({
       childProfileId: "child-synth-10yo",
       fromLocalDate: "2026-09-01",
       horizonDays: 28,
@@ -308,18 +439,73 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
           kind: "WEEKLY",
           weekdays: [6, 7],
           validityStartDate: "2026-09-01",
-          validityEndDate: "2026-10-11", // Sun Oct 11 -> next gap is Sat 2026-10-17 (>28d!)
+          validityEndDate: "2026-10-11", // Sun Oct 11 -> next gap Sat 2026-10-17 (>28d)
+        },
+        {
+          scheduleId: "other-child-daily",
+          childProfileId: "child-synth-6yo",
+          category: "COMMON",
+          kind: "DAILY",
+          validityStartDate: "2026-09-01",
+          validityEndDate: "2026-12-31",
         },
       ],
     });
-    expect(report.horizonStatuses).toHaveLength(28);
-    expect(report.horizonStatuses.every((d) => d.isCovered)).toBe(true);
-    expect(report.missingRecurringWeekdaysAtStart).toEqual([]);
-    expect(report.nextKnownGapDate).toBe("2026-10-17");
-    expect(report.gapRestoredLater).toBe(true);
+    expect(reportExpired.horizonStatuses).toHaveLength(28);
+    expect(reportExpired.horizonStatuses.every((d) => d.isCovered)).toBe(true);
+    expect(reportExpired.missingRecurringWeekdaysAtStart).toEqual([]);
+    expect(reportExpired.nextKnownGapDate).toBe("2026-10-17");
+    expect(reportExpired.gapRestoredLater).toBe(false);
+
+    // AC-098 per-child separation + AC-100 one-off covers single Saturday without recurring coverage
+    const reportOneOff = evaluateCommonCoverage({
+      childProfileId: "child-synth-10yo",
+      fromLocalDate: "2026-09-01",
+      horizonDays: 14,
+      schedules: [
+        {
+          scheduleId: "weekdays",
+          childProfileId: "child-synth-10yo",
+          category: "COMMON",
+          kind: "WEEKLY",
+          weekdays: [1, 2, 3, 4, 5],
+          validityStartDate: "2026-09-01",
+          validityEndDate: "2026-12-31",
+        },
+        {
+          scheduleId: "one-off-sat",
+          childProfileId: "child-synth-10yo",
+          category: "COMMON",
+          kind: "ONE_OFF",
+          validityStartDate: "2026-09-05", // Saturday
+          validityEndDate: "2026-09-05",
+        },
+      ],
+    });
+    expect(reportOneOff.missingRecurringWeekdaysAtStart).toEqual([6, 7]);
+    expect(reportOneOff.horizonStatuses[4]?.coveredByOneOff).toBe(true);
+    expect(reportOneOff.nextKnownGapDate).toBe("2026-09-06"); // Sunday uncovered
+
+    // SI-03: >730 day expiry still detected
+    const longReport = evaluateCommonCoverage({
+      childProfileId: "child-synth-6yo",
+      fromLocalDate: "2026-09-01",
+      schedules: [
+        {
+          scheduleId: "multi-year",
+          childProfileId: "child-synth-6yo",
+          category: "COMMON",
+          kind: "DAILY",
+          validityStartDate: "2026-09-01",
+          validityEndDate: "2029-12-31", // >1200 days
+        },
+      ],
+    });
+    expect(longReport.nextKnownGapDate).toBe("2030-01-01");
+    expect(longReport.gapRestoredLater).toBe(false);
   });
 
-  it("computes exact ED-14 dashboard denominators including N/A on zero denominator (AC-104, AC-105)", () => {
+  it("computes exact ED-14 dashboard denominators including AC-105 1/4 on-time rate and N/A", () => {
     const facts: DashboardOccurrenceFact[] = [
       {
         occurrenceId: "o1",
@@ -364,7 +550,7 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
         isClosedWithoutSubmission: false,
         finalOutcome: "UNFINALIZED",
         isRawOnTimeFirstAttemptNoRedo: false,
-        finalAwardMicro: 20n * MICRO_SCALE, // preview must be excluded
+        finalAwardMicro: 20n * MICRO_SCALE,
       },
       {
         occurrenceId: "o6",
@@ -388,8 +574,49 @@ describe("SPK-05 Strict COMMON streak, pending bridge, coverage & ED-14 metrics"
     expect(metrics.pendingCount).toBe(1);
     expect(metrics.completionRate).toEqual({ num: 1n, den: 4n });
     expect(metrics.completionRateDisplay).toBe("25.00%");
-    expect(metrics.onTimeFirstAttemptRate).toEqual({ num: 1n, den: 1n });
     expect(metrics.awardedPointsMicro).toBe(30n * MICRO_SCALE);
+
+    // AC-105 separate 4-approval / 1-on-time cohort -> 1/4 = 25.00%
+    const onTimeCohort = computeDashboardMetrics([
+      {
+        occurrenceId: "a1",
+        isExcused: false,
+        hasAcceptedInitialSubmission: true,
+        isClosedWithoutSubmission: false,
+        finalOutcome: "APPROVED_FULL",
+        isRawOnTimeFirstAttemptNoRedo: true,
+        finalAwardMicro: 20n * MICRO_SCALE,
+      },
+      {
+        occurrenceId: "a2",
+        isExcused: false,
+        hasAcceptedInitialSubmission: true,
+        isClosedWithoutSubmission: false,
+        finalOutcome: "APPROVED_FULL",
+        isRawOnTimeFirstAttemptNoRedo: false,
+        finalAwardMicro: 10n * MICRO_SCALE,
+      },
+      {
+        occurrenceId: "a3",
+        isExcused: false,
+        hasAcceptedInitialSubmission: true,
+        isClosedWithoutSubmission: false,
+        finalOutcome: "APPROVED_FULL",
+        isRawOnTimeFirstAttemptNoRedo: false,
+        finalAwardMicro: 10n * MICRO_SCALE,
+      },
+      {
+        occurrenceId: "a4",
+        isExcused: false,
+        hasAcceptedInitialSubmission: true,
+        isClosedWithoutSubmission: false,
+        finalOutcome: "APPROVED_FULL",
+        isRawOnTimeFirstAttemptNoRedo: false,
+        finalAwardMicro: 10n * MICRO_SCALE,
+      },
+    ]);
+    expect(onTimeCohort.onTimeFirstAttemptRate).toEqual({ num: 1n, den: 4n });
+    expect(onTimeCohort.onTimeFirstAttemptRateDisplay).toBe("25.00%");
 
     const empty = computeDashboardMetrics([]);
     expect(empty.completionRate).toBeNull();

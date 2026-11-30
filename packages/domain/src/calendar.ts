@@ -179,13 +179,49 @@ export interface LocalDayWindow {
 }
 
 /**
+ * Resolve the first UTC millisecond belonging to `localDate` in `ianaZone`.
+ * Handles DST transitions at 00:00 local midnight (e.g., America/Santiago, America/Havana)
+ * where 00:00:00 does not exist and the local day begins at 01:00:00 (ED-01, AC-117).
+ */
+export function resolveDayStartUtcMs(localDate: LocalDate, ianaZone: string): number {
+  try {
+    return resolveLocalWallTimeToUtcMs(localDate, "00:00:00", ianaZone, "earlier");
+  } catch (err) {
+    if (!(err instanceof CalendarWallTimeError) || err.code !== "NONEXISTENT_WALL_TIME") {
+      throw err;
+    }
+  }
+
+  const { year, month, day } = parseLocalDate(localDate);
+  const utcMid = Date.UTC(year, month - 1, day, 0, 0, 0);
+  // Bounded binary search over [utcMid - 18h, utcMid + 18h] for first instant whose localDate >= target
+  let low = utcMid - 18 * 3_600_000;
+  let high = utcMid + 18 * 3_600_000;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (toLocalDate(mid, ianaZone) >= localDate) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  if (toLocalDate(low, ianaZone) !== localDate) {
+    throw new CalendarWallTimeError(
+      "NONEXISTENT_WALL_TIME",
+      `Unable to resolve day start for ${localDate} in ${ianaZone}`,
+    );
+  }
+  return low;
+}
+
+/**
  * Resolve [local midnight inclusive, next local midnight exclusive) in the household IANA zone.
- * Handles 23h spring-forward and 25h fall-back DST days accurately (ED-01, AC-117).
+ * Handles 23h spring-forward (including 00:00 DST gaps) and 25h fall-back DST days (ED-01, AC-117).
  */
 export function getLocalDayWindow(localDate: LocalDate, ianaZone: string): LocalDayWindow {
-  const startMs = resolveLocalWallTimeToUtcMs(localDate, "00:00:00", ianaZone, "earlier");
+  const startMs = resolveDayStartUtcMs(localDate, ianaZone);
   const nextDate = addDaysLocalDate(localDate, 1);
-  const endMs = resolveLocalWallTimeToUtcMs(nextDate, "00:00:00", ianaZone, "earlier");
+  const endMs = resolveDayStartUtcMs(nextDate, ianaZone);
   return {
     localDate,
     ianaZone,

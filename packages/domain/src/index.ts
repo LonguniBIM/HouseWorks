@@ -74,6 +74,7 @@ export {
   CalendarWallTimeError,
   evaluateAttemptTiming,
   getLocalDayWindow,
+  resolveDayStartUtcMs,
   resolveLocalWallTimeToUtcMs,
   toLocalDate,
   type AttemptTimingEvaluation,
@@ -99,6 +100,7 @@ export {
   type StreakDayEntry,
   type StreakOccurrenceFact,
   type StreakRun,
+  type UnresolvedWorkCorrectionAttribution,
 } from "./streaks.js";
 export {
   COVERAGE_ADVISORY_REMINDER,

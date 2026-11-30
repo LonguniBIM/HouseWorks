@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  calculateAward,
   canExecuteOccurrenceInPeriod,
   computeNormalizedU,
   computeStandardPointsMicro,
@@ -14,8 +15,6 @@ import {
 
 describe("SPK-05 Rational progression U & unlimited levels (D09, ED-03, AC-070..AC-079, AC-121)", () => {
   it("computes exact rational U across periods without intermediate rounding (AC-070, AC-071, AC-121)", () => {
-    // Period 1: B_1 = 80 (e.g., S_1 = 800, D_1 = 10), P_1 = 160 -> 2
-    // Period 2: B_2 = 100 (e.g., S_2 = 1000, D_2 = 10), P_2 = 300 -> 3; U = 5
     const u = computeNormalizedU([
       {
         periodId: "P1",
@@ -54,6 +53,28 @@ describe("SPK-05 Rational progression U & unlimited levels (D09, ED-03, AC-070..
     ]);
     expect(uFraction).toEqual({ num: 7n, den: 1n });
     expect(resolveLevel(uFraction).level).toBe(2);
+
+    // NO_BUDGET zero-award period contributes 0 cleanly, while positive award with S=0 throws
+    expect(
+      computeNormalizedU([
+        {
+          periodId: "P-EMPTY",
+          awardedPointsMicro: 0n,
+          plannedTotalMicroS: 0n,
+          eligibleDaysCountD: 122,
+        },
+      ]),
+    ).toEqual({ num: 0n, den: 1n });
+    expect(() =>
+      computeNormalizedU([
+        {
+          periodId: "P-BAD",
+          awardedPointsMicro: 10n * MICRO_SCALE,
+          plannedTotalMicroS: 0n,
+          eligibleDaysCountD: 10,
+        },
+      ]),
+    ).toThrow(/NO_BUDGET/);
   });
 
   it("matches every AC-076 threshold and never grants an early level via 2-decimal display rounding", () => {
@@ -81,7 +102,6 @@ describe("SPK-05 Rational progression U & unlimited levels (D09, ED-03, AC-070..
       expect(exactRes.withinLevelProgress).toEqual({ num: 0n, den: 1n });
 
       if (thresholdU > 0) {
-        // Just below threshold: displayU rounds to thresholdU.00, yet level remains expectedLevel - 1!
         const justBelow = rational(BigInt(thresholdU) * 1_000_000n - 1n, 1_000_000n);
         const belowRes = resolveLevel(justBelow);
         expect(belowRes.level).toBe(expectedLevel - 1);
@@ -89,31 +109,41 @@ describe("SPK-05 Rational progression U & unlimited levels (D09, ED-03, AC-070..
       }
     }
 
-    // Within-level progress exact check: U = 113 -> L10 (98), next L11 (128), (113-98)/(128-98) = 15/30 = 1/2
     const midL10 = resolveLevel(rational(113n, 1n));
     expect(midL10.level).toBe(10);
     expect(midL10.withinLevelProgress).toEqual({ num: 1n, den: 2n });
     expect(midL10.withinLevelPercentDisplay).toBe("50.00%");
   });
 
-  it("verifies AC-077 120-day illustration and AC-078 sample day arithmetic", () => {
-    // 120-day period: 80%, 100%, 150% -> U = 96 (L9), 120 (L10), 180 (L12)
+  it("verifies AC-077 120-day illustration and AC-078 sample day arithmetic via calculateAward", () => {
     expect(resolveLevel(rational(96n, 1n)).level).toBe(9);
     expect(resolveLevel(rational(120n, 1n)).level).toBe(10);
     expect(resolveLevel(rational(180n, 1n)).level).toBe(12);
 
-    // AC-078 sample workload: 20-pt COMMON already includes x2 (base 10 * 2)
-    const age6Standard =
-      4n * computeStandardPointsMicro({ basePoints: 10, categoryMultiplier: 1 }) +
-      2n * computeStandardPointsMicro({ basePoints: 10, categoryMultiplier: 2 });
-    expect(age6Standard).toBe(80_000_000n);
-    expect((age6Standard * 15n) / 10n).toBe(120_000_000n);
+    const personalB = computeStandardPointsMicro({ basePoints: 10, categoryMultiplier: 1 });
+    const commonB = computeStandardPointsMicro({ basePoints: 10, categoryMultiplier: 2 });
+    const personalMax = calculateAward({
+      standardPointsMicro: personalB,
+      outcome: "APPROVED_FULL",
+      participation: "POSITIVE",
+      isRawLate: false,
+      isRedo: false,
+    }).awardMicro;
+    const commonMax = calculateAward({
+      standardPointsMicro: commonB,
+      outcome: "APPROVED_FULL",
+      participation: "POSITIVE",
+      isRawLate: false,
+      isRedo: false,
+    }).awardMicro;
 
-    const age10Standard =
-      4n * computeStandardPointsMicro({ basePoints: 10, categoryMultiplier: 1 }) +
-      5n * computeStandardPointsMicro({ basePoints: 10, categoryMultiplier: 2 });
-    expect(age10Standard).toBe(140_000_000n);
-    expect((age10Standard * 15n) / 10n).toBe(210_000_000n);
+    // Age 6 sample: 4 PERSONAL + 2 COMMON = 80 standard, 120 max positive
+    expect(4n * personalB + 2n * commonB).toBe(80_000_000n);
+    expect(4n * personalMax + 2n * commonMax).toBe(120_000_000n);
+
+    // Age 10 sample: 4 PERSONAL + 5 COMMON = 140 standard, 210 max positive
+    expect(4n * personalB + 5n * commonB).toBe(140_000_000n);
+    expect(4n * personalMax + 5n * commonMax).toBe(210_000_000n);
   });
 });
 
@@ -137,7 +167,9 @@ describe("SPK-05 4-month periods, S_k/D_k baselines & NO_BUDGET guard (D10, ED-0
   });
 
   it("clips first participation period with zero prehistory and includes 0-task days in D_k (AC-073, AC-074)", () => {
-    expect(() => getPeriodForLocalDate("2026-12-14", "2026-12-15")).toThrow(/precedes child participationStartDate/);
+    expect(() => getPeriodForLocalDate("2026-12-14", "2026-12-15")).toThrow(
+      /precedes child participationStartDate/,
+    );
 
     const clipped = getPeriodForLocalDate("2026-12-20", "2026-12-15");
     expect(clipped.isClippedFirstPeriod).toBe(true);
@@ -166,7 +198,7 @@ describe("SPK-05 4-month periods, S_k/D_k baselines & NO_BUDGET guard (D10, ED-0
       scheduleId: "sched-5d",
       category: "COMMON",
       kind: "WEEKLY",
-      weekdays: [1, 2, 3, 4, 5], // Mon..Fri in Dec 25..31, 2026: Fri 25, Mon 28, Tue 29, Wed 30, Thu 31 = 5 days
+      weekdays: [1, 2, 3, 4, 5],
       standardPointsMicro: 80_000_000n,
       validityStartDate: "2026-12-25",
       validityEndDate: "2026-12-31",
@@ -196,19 +228,29 @@ describe("SPK-05 4-month periods, S_k/D_k baselines & NO_BUDGET guard (D10, ED-0
     expect(emptyBaseline.status).toBe("NO_BUDGET");
     expect(emptyBaseline.plannedTotalMicroS).toBe(0n);
 
-    // Own-period new original occurrence blocked
+    // Own-period new original occurrence blocked when original period is NO_BUDGET
     const ownCheck = canExecuteOccurrenceInPeriod({
-      originalPeriodBaseline: emptyBaseline,
-      isPriorPeriodAction: false,
+      occurrenceOriginalPeriodBaseline: emptyBaseline,
+      currentCalendarPeriodBaseline: emptyBaseline,
     });
     expect(ownCheck.allowed).toBe(false);
     expect(ownCheck.reason).toContain("NO_BUDGET");
 
-    // Prior-period delayed review or one-off redo under its original positive baseline remains allowed
+    // Prior-period action remains allowed when current calendar period is NO_BUDGET
     const priorCheck = canExecuteOccurrenceInPeriod({
-      originalPeriodBaseline: priorBaseline,
-      isPriorPeriodAction: true,
+      occurrenceOriginalPeriodBaseline: priorBaseline,
+      currentCalendarPeriodBaseline: emptyBaseline,
     });
     expect(priorCheck.allowed).toBe(true);
+
+    // Prior-period occurrence whose OWN original period was also NO_BUDGET is blocked
+    const emptyPriorWindow = getPeriodForLocalDate("2026-12-20", "2026-12-15");
+    const emptyPriorBaseline = derivePeriodBaseline(emptyPriorWindow, []);
+    const priorEmptyCheck = canExecuteOccurrenceInPeriod({
+      occurrenceOriginalPeriodBaseline: emptyPriorBaseline,
+      currentCalendarPeriodBaseline: emptyBaseline,
+    });
+    expect(priorEmptyCheck.allowed).toBe(false);
+    expect(priorEmptyCheck.reason).toContain("original period also has zero baseline");
   });
 });
