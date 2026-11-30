@@ -3962,7 +3962,7 @@ def _run_agy_pass(
         "--mode",
         "plan",
         "--settings",
-        json.dumps({"permissions": {"allow": ["command(echo noop)"]}}),
+        json.dumps({"permissions": {"allow": ["command(*)"]}}),
         "--model",
         model,
         "--output-format",
