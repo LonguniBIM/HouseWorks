@@ -3961,6 +3961,8 @@ def _run_agy_pass(
         "--sandbox",
         "--mode",
         "plan",
+        "--settings",
+        json.dumps({"permissions": {"allow": ["command(echo noop)"]}}),
         "--model",
         model,
         "--output-format",
