@@ -1,0 +1,23 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+src = ["harness"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+]
+ignore = [
+    "E501", # handled by line-length budget / formatter
+]
+
+[tool.pytest.ini_options]
+testpaths = ["harness/tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: tests exercising subprocess or git integration",
+]

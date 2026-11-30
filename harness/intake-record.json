@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-11-30T03:27:00Z",
+  "project_slug": "houseworks",
+  "posture": "greenfield",
+  "discovered_facts": {
+    "git_branch": "main",
+    "baseline_head_sha": "UNBORN_AT_INTAKE",
+    "working_tree_clean": true,
+    "host_os": "windows",
+    "languages_and_frameworks": [
+      "React",
+      "TypeScript",
+      "Vite PWA",
+      "Cloudflare Workers Static Assets",
+      "Supabase Auth / PostgreSQL / Private Storage",
+      "Python 3.14 (Harness & Gates)"
+    ],
+    "existing_ci_files": [],
+    "existing_agent_files": [],
+    "installed_clis": {
+      "claude": "not_checked",
+      "codex": "codex-cli 0.172.0",
+      "agy": "1.5.20",
+      "gemini": "not_checked",
+      "python": "3.14.3",
+      "ruff": "0.15.15",
+      "pytest": "8.4.2",
+      "node": "v24.13.1",
+      "pnpm": "10.11.0",
+      "git": "2.52.0.windows.1"
+    }
+  },
+  "user_choices": {
+    "primary_agent_family": "google_antigravity",
+    "execution_surface": "hybrid_app_and_cli",
+    "optimization_priority": "quality_focused",
+    "explicit_model_preferences": {
+      "coordinator": "gemini-4-neon-medium",
+      "peer": "gemini-4-hydrogen-high",
+      "reviewer_pass1": "claude-opus-5-5-high",
+      "reviewer_pass2": "claude-opus-5-5-high",
+      "reviewer_fallback": "gemini-4-carbon-high"
+    },
+    "explicit_effort_preferences": {
+      "coordinator": "fixed_in_slug",
+      "peer": "fixed_in_slug",
+      "reviewer": "fixed_in_slug (high)"
+    },
+    "excluded_model_prefixes": [
+      "gemini-3.8-flash",
+      "gemini-4-argon",
+      "gemini-pro-orchestrator-argon",
+      "gemini-3.7-flash",
+      "gemini-2.5-pro"
+    ],
+    "task_budget_usd_default": 6.0,
+    "privacy_or_network_constraints": [
+      "Private household evidence bucket only (D08)",
+      "Same-origin Worker gateway; zero service-role or PIN pepper in browser (ED-06, ED-07)",
+      "Unattended 72-hour post-final-decision photo byte removal (ED-12)"
+    ],
+    "intentional_deviations": [
+      "Owner explicitly overrode Codex Room reviewer backend from OpenAI Codex CLI (gpt-6.1-sol) to Antigravity CLI (agy --sandbox --mode plan) with claude-opus-5-5-high primary and gemini-4-carbon-high quota-exhaustion fallback. Preserves zero-history read-only frozen-archive 2-pass isolation and cross-vendor quota pool separation (anthropic_agy vs gemini_agy)."
+    ]
+  },
+  "provider_readiness_no_secrets": {
+    "primary_runtime_authenticated": true,
+    "codex_room_authenticated": true,
+    "permitted_fallback_runtimes": [
+      "agy"
+    ]
+  },
+  "protected_boundaries": {
+    "denied_paths": [
+      ".env",
+      ".env.*",
+      "HouseWorks-MVP-Specification.md",
+      "HouseWorks-MVP-Implementation-Plan.md",
+      "HouseWorks-MVP-Acceptance-Scenarios.md",
+      "HouseWorks-MVP-Implementation-Agent-Prompt.md",
+      "HouseWorks-MVP-To-Spec-Handoff-2026-11-30.md",
+      "harness/model-policy.json",
+      ".agents/hooks.json"
+    ],
+    "high_risk_path_markers": [
+      "supabase/",
+      "migrations/",
+      "worker/",
+      "auth",
+      "session",
+      "pin",
+      "evidence",
+      "retention",
+      "harness/"
+    ],
+    "forbidden_operations": [
+      "Exposing SUPABASE_SERVICE_ROLE_KEY or CHILD_PIN_PEPPER in frontend/",
+      "Using public evidence buckets or service-worker caching of evidence images",
+      "Mutating finalized parental decisions or awards",
+      "Bypassing server-accepted start/submission timestamps with client clocks"
+    ]
+  },
+  "authoritative_g3_commands": {
+    "static_and_policy": [
+      "python harness/scripts/arch_check.py --root . --json"
+    ],
+    "lint": [
+      "ruff check harness"
+    ],
+    "typecheck": [
+      "pnpm typecheck (when S1+ package.json exists)"
+    ],
+    "unit_and_integration_tests": [
+      "pytest harness/tests -q",
+      "pnpm test (when S1+ package.json exists)"
+    ]
+  },
+  "unresolved_items": [
+    "Real family setup data (child names, avatars, PINs, birth dates, participation dates, household IANA timezone, schedules, parent accounts) remains setup data for S1/S3/S8.",
+    "Run live 4-case reviewer_canary.py against claude-opus-5-5-high and gemini-4-carbon-high on HouseWorks canary cases when ready for live benchmark acceptance."
+  ]
+}

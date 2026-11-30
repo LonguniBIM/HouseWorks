@@ -1,0 +1,862 @@
+"""Executable build-verifier gate (test-required.md §8).
+
+Runs all deterministic checks on an immutable commit snapshot (or worktree when
+``--commit`` is omitted), enforces bounded step/total subprocess timeouts, fails
+visibly when zero tests are collected, and prevents unverified completion claims.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+try:
+    from harness.scripts.schema_utils import (
+        cleanup_readonly_tree,
+        close_job_handle,
+        is_strict_bool,
+        is_strict_int,
+        materialize_frozen_tree,
+        run_managed_cmd,
+        spawn_managed_process,
+        terminate_process_tree,
+    )
+except ImportError:
+    from schema_utils import (
+        cleanup_readonly_tree,
+        close_job_handle,
+        is_strict_bool,
+        is_strict_int,
+        materialize_frozen_tree,
+        run_managed_cmd,
+        spawn_managed_process,
+        terminate_process_tree,
+    )
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed")
+PYTEST_ZERO_RE = re.compile(r"(?:collected\s+0\s+items|no\s+tests\s+ran)", re.IGNORECASE)
+
+
+def _validate_vitest_report(report_path: Path) -> tuple[bool, str, dict[str, int] | None]:
+    """Validate structured Vitest JSON output strictly against zero-test and bool-as-int bypasses."""
+    if not report_path.is_file():
+        return False, "Vitest JSON report missing after frontend_test exited 0.", None
+    try:
+        raw = report_path.read_text(encoding="utf-8")
+        report = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, f"Malformed Vitest JSON report: {exc}", None
+
+    if not isinstance(report, dict):
+        return False, f"Vitest JSON report must be a JSON object, got {type(report).__name__}.", None
+
+    success = report.get("success")
+    if not is_strict_bool(success) or success is not True:
+        return False, f"Vitest report 'success' must be boolean True, got {success!r}.", None
+
+    failed_suites = report.get("numFailedTestSuites")
+    if not is_strict_int(failed_suites) or failed_suites != 0:
+        return False, f"Vitest report 'numFailedTestSuites' must be integer 0, got {failed_suites!r}.", None
+
+    failed_tests = report.get("numFailedTests")
+    if not is_strict_int(failed_tests) or failed_tests != 0:
+        return False, f"Vitest report 'numFailedTests' must be integer 0, got {failed_tests!r}.", None
+
+    total_tests = report.get("numTotalTests")
+    if not is_strict_int(total_tests) or total_tests < 1:
+        return False, f"Vitest report 'numTotalTests' must be >= 1 (zero tests executed), got {total_tests!r}.", None
+
+    passed_tests = report.get("numPassedTests")
+    if not is_strict_int(passed_tests) or passed_tests < 1:
+        return False, f"Vitest report 'numPassedTests' must be >= 1, got {passed_tests!r}.", None
+
+    return (
+        True,
+        "",
+        {
+            "numTotalTests": total_tests,
+            "numPassedTests": passed_tests,
+            "numFailedTests": failed_tests,
+            "numFailedTestSuites": failed_suites,
+        },
+    )
+
+
+def _run_frontend_test_step(
+    *,
+    pnpm_cmd: list[str],
+    frontend_dir: Path,
+    target_root: Path,
+    scripts: Any,
+    step_timeout_sec: float,
+    deadline: float | None,
+    isolated_env: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Run mandatory Vitest suite with structured JSON report validation."""
+    has_test_script = (
+        isinstance(scripts, dict)
+        and isinstance(scripts.get("test"), str)
+        and bool(scripts["test"].strip())
+    )
+    if not has_test_script:
+        return {
+            "name": "frontend_test",
+            "command": [*pnpm_cmd, "--dir", str(frontend_dir), "test"],
+            "cwd": str(target_root),
+            "status": "BLOCKED",
+            "exit_code": 2,
+            "duration_ms": 0,
+            "stdout_sha256": _sha256_text(""),
+            "stderr_sha256": _sha256_text(""),
+            "summary": "Required frontend/package.json scripts.test missing, empty, or invalid.",
+        }
+
+    vitest_temp = tempfile.TemporaryDirectory(prefix="bv-vitest-")
+    try:
+        report_path = Path(vitest_temp.name) / "vitest-report.json"
+        cmd = [
+            *pnpm_cmd,
+            "--dir",
+            str(frontend_dir),
+            "test",
+            "--reporter=default",
+            "--reporter=json",
+            f"--outputFile={report_path}",
+        ]
+        try:
+            step = _run_step(
+                "frontend_test",
+                cmd,
+                cwd=target_root,
+                check_pytest=False,
+                step_timeout_sec=step_timeout_sec,
+                deadline=deadline,
+                env=isolated_env,
+                block_on_infra_error=True,
+            )
+        except (OSError, RuntimeError) as exc:
+            err_msg = str(exc)
+            return {
+                "name": "frontend_test",
+                "command": cmd,
+                "cwd": str(target_root),
+                "status": "BLOCKED",
+                "exit_code": 2,
+                "duration_ms": 0,
+                "stdout_sha256": _sha256_text(""),
+                "stderr_sha256": _sha256_text(err_msg),
+                "summary": f"SPAWN_ERROR ({type(exc).__name__}): {err_msg}",
+            }
+        if step["status"] == "PASSED" and step["exit_code"] == 0:
+            ok, reason, metrics = _validate_vitest_report(report_path)
+            if ok and metrics is not None:
+                step["vitest_report"] = metrics
+            else:
+                step["status"] = "FAILED"
+                step["exit_code"] = 1
+                existing_summary = step.get("summary", "")
+                step["summary"] = f"{reason} | {existing_summary}" if existing_summary else reason
+        return step
+    finally:
+        try:
+            vitest_temp.cleanup()
+        except OSError:
+            cleanup_readonly_tree(Path(vitest_temp.name))
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _resolve_tool(name: str, python_module: str | None = None) -> list[str]:
+    for candidate in (f"{name}.cmd", f"{name}.exe", name):
+        found = shutil.which(candidate)
+        if found:
+            if found.lower().endswith(".ps1"):
+                return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", found]
+            return [found]
+    ps1 = shutil.which(f"{name}.ps1")
+    if ps1:
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1]
+    if python_module:
+        return [sys.executable, "-m", python_module]
+    raise FileNotFoundError(f"Required tool '{name}' not found on PATH.")
+
+
+def _resolve_backend_venv_python(root: Path) -> Path | None:
+    for rel in (Path("backend/.venv/Scripts/python.exe"), Path("backend/.venv/bin/python")):
+        candidate = root / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _run_cmd(
+    cmd: list[str],
+    cwd: Path,
+    *,
+    timeout_sec: float | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str, bool, str | None]:
+    try:
+        proc, job_handle = spawn_managed_process(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except (OSError, RuntimeError) as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        return 1, "", err_msg, False, err_msg
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec if timeout_sec and timeout_sec > 0 else None)
+        return (proc.returncode if proc.returncode is not None else 1), stdout or "", stderr or "", False, None
+    except subprocess.TimeoutExpired:
+        terminate_process_tree(proc, job_handle=job_handle)
+        job_handle = None
+        try:
+            stdout, stderr = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        return 124, stdout or "", stderr or "", True, None
+    finally:
+        close_job_handle(job_handle)
+
+
+def _run_step(
+    name: str,
+    cmd: list[str],
+    cwd: Path,
+    *,
+    check_pytest: bool = False,
+    step_timeout_sec: float = 180.0,
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
+    block_on_infra_error: bool = False,
+) -> dict[str, Any]:
+    effective_timeout: float | None = step_timeout_sec if step_timeout_sec > 0 else None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "name": name,
+                "command": cmd,
+                "cwd": str(cwd),
+                "status": "BLOCKED" if block_on_infra_error else "FAILED",
+                "exit_code": 2 if block_on_infra_error else 124,
+                "duration_ms": 0,
+                "stdout_sha256": _sha256_text(""),
+                "stderr_sha256": _sha256_text(""),
+                "summary": "TIMED_OUT: total_timeout_sec exhausted before step started.",
+            }
+        effective_timeout = min(effective_timeout, remaining) if effective_timeout is not None else remaining
+
+    start = time.monotonic()
+    exit_code, stdout, stderr, timed_out, spawn_error = _run_cmd(
+        cmd, cwd=cwd, timeout_sec=effective_timeout, env=env
+    )
+    duration_ms = int((time.monotonic() - start) * 1000)
+    combined = f"{stdout}\n{stderr}".strip()
+    status = "PASSED" if exit_code == 0 else "FAILED"
+    note = ""
+
+    if timed_out:
+        status = "BLOCKED" if block_on_infra_error else "FAILED"
+        exit_code = 2 if block_on_infra_error else 124
+        timeout_str = f"{effective_timeout:.2f}s" if effective_timeout is not None else "unknown"
+        note = f"TIMED_OUT after {timeout_str}"
+    elif spawn_error is not None:
+        status = "BLOCKED" if block_on_infra_error else "FAILED"
+        exit_code = 2 if block_on_infra_error else 1
+    elif check_pytest:
+        if exit_code == 5 or PYTEST_ZERO_RE.search(combined) or not PYTEST_PASSED_RE.search(combined):
+            status = "FAILED"
+            note = "Zero tests collected/passed (test-required.md §8 forbids empty test gate)."
+            if exit_code == 0:
+                exit_code = 1
+
+    if spawn_error is not None:
+        summary = f"SPAWN_ERROR: {spawn_error}"
+    else:
+        last_lines = [ln for ln in combined.splitlines() if ln.strip()][-6:]
+        summary = " | ".join(last_lines)
+        if note:
+            summary = f"{note} | {summary}" if summary else note
+
+    return {
+        "name": name,
+        "command": cmd,
+        "cwd": str(cwd),
+        "status": status,
+        "exit_code": exit_code,
+        "duration_ms": duration_ms,
+        "stdout_sha256": _sha256_text(stdout),
+        "stderr_sha256": _sha256_text(stderr),
+        "summary": summary,
+    }
+
+
+def _git_snapshot(root: Path, *, timeout_sec: float = 60.0) -> dict[str, Any]:
+    rev = run_managed_cmd(["git", "-C", str(root), "rev-parse", "HEAD"], timeout_sec=timeout_sec)
+    status_proc = run_managed_cmd(["git", "-C", str(root), "status", "--porcelain"], timeout_sec=timeout_sec)
+    dirty_files = [ln for ln in status_proc.stdout.splitlines() if ln.strip()] if status_proc.returncode == 0 else []
+    return {
+        "initialized": rev.returncode == 0,
+        "git_sha": rev.stdout.strip() if rev.returncode == 0 else None,
+        "worktree_dirty": bool(dirty_files),
+        "dirty_files": dirty_files,
+    }
+
+
+def _isolated_python_env(live_root: Path, target_root: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    guard_dir = target_root.parent / "_site_guard"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    sitecustomize = guard_dir / "sitecustomize.py"
+    sitecustomize.write_text(
+        "\n".join(
+            [
+                "import os",
+                "import sys",
+                "from pathlib import Path",
+                "",
+                "_live = os.environ.get('HOUSEWORKS_LIVE_ROOT')",
+                "_frozen = os.environ.get('HOUSEWORKS_FROZEN_ROOT')",
+                "_venv = os.environ.get('HOUSEWORKS_VENV_ROOT')",
+                "if _live and _frozen:",
+                "    live_p = Path(_live).resolve()",
+                "    frozen_p = Path(_frozen).resolve()",
+                "    venv_p = Path(_venv).resolve() if _venv else None",
+                "",
+                "    def _allowed(entry: str) -> bool:",
+                "        try:",
+                "            p = Path(entry).resolve() if entry else Path.cwd().resolve()",
+                "        except OSError:",
+                "            return True",
+                "        if p == frozen_p or p.is_relative_to(frozen_p):",
+                "            return True",
+                "        if venv_p is not None and (p == venv_p or p.is_relative_to(venv_p)):",
+                "            return True",
+                "        if p == live_p or p.is_relative_to(live_p):",
+                "            return False",
+                "        return True",
+                "",
+                "    sys.path[:] = [e for e in sys.path if _allowed(e)]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    py_paths = [str(guard_dir)]
+    backend_dir = target_root / "backend"
+    if backend_dir.is_dir():
+        py_paths.append(str(backend_dir))
+    py_paths.append(str(target_root))
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    env["HOUSEWORKS_LIVE_ROOT"] = str(live_root.resolve())
+    env["HOUSEWORKS_FROZEN_ROOT"] = str(target_root.resolve())
+    env["UV_NO_SYNC"] = "1"
+    venv_root = live_root / "backend" / ".venv"
+    if venv_root.is_dir():
+        env["HOUSEWORKS_VENV_ROOT"] = str(venv_root.resolve())
+    else:
+        env.pop("HOUSEWORKS_VENV_ROOT", None)
+    return env
+
+
+def _attach_dir_link(link_path: Path, target_path: Path) -> bool:
+    """Attach a temporary directory junction (Windows) or symlink (POSIX) if absent."""
+    if link_path.exists() or link_path.is_symlink() or not target_path.is_dir():
+        return False
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path.resolve())],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to create directory junction '{link_path}' -> '{target_path}': "
+                f"{(proc.stderr or proc.stdout).strip()}"
+            )
+    else:
+        os.symlink(str(target_path.resolve()), str(link_path), target_is_directory=True)
+    return True
+
+
+def _detach_dir_link(link_path: Path) -> None:
+    """Detach only the junction/symlink itself without mutating or deleting target contents."""
+    try:
+        if link_path.is_symlink():
+            link_path.unlink(missing_ok=True)
+        elif os.name == "nt" and link_path.exists():
+            os.rmdir(link_path)
+        elif link_path.exists():
+            link_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _remaining_budget(deadline: float | None, default: float = 60.0) -> float:
+    if deadline is None:
+        return default
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("TIMED_OUT: total_timeout_sec exhausted.")
+def _remaining_budget(deadline: float | None, default: float = 60.0) -> float:
+    if deadline is None:
+        return default
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError(f"Verifier total budget exhausted while checking step ({rem:.1f}s remaining).")
+    return min(default, rem)
+
+
+def _run_node_package_checks(
+    *,
+    pkg_dir: Path,
+    prefix: str,
+    live_pkg_dir: Path,
+    target_root: Path,
+    is_frozen: bool,
+    step_timeout_sec: float,
+    deadline: float | None,
+    isolated_env: dict[str, str] | None,
+    attached_links: list[Path],
+) -> list[dict[str, Any]]:
+    """Run deterministic TypeScript/Vite/Vitest verification for a Node package."""
+    out_steps: list[dict[str, Any]] = []
+    pkg_json = pkg_dir / "package.json"
+    if is_frozen:
+        live_node_modules = live_pkg_dir / "node_modules"
+        frozen_node_modules = pkg_dir / "node_modules"
+        if _attach_dir_link(frozen_node_modules, live_node_modules):
+            attached_links.append(frozen_node_modules)
+    pnpm_cmd = _resolve_tool("pnpm")
+    pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
+    scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+    if isinstance(scripts, dict):
+        if "typecheck" in scripts:
+            out_steps.append(
+                _run_step(
+                    f"{prefix}_typecheck",
+                    [*pnpm_cmd, "--dir", str(pkg_dir), "typecheck"],
+                    cwd=target_root,
+                    check_pytest=False,
+                    step_timeout_sec=step_timeout_sec,
+                    deadline=deadline,
+                    env=isolated_env,
+                )
+            )
+        if "build" in scripts:
+            out_steps.append(
+                _run_step(
+                    f"{prefix}_build",
+                    [*pnpm_cmd, "--dir", str(pkg_dir), "build"],
+                    cwd=target_root,
+                    check_pytest=False,
+                    step_timeout_sec=step_timeout_sec,
+                    deadline=deadline,
+                    env=isolated_env,
+                )
+            )
+        if "lint" in scripts:
+            out_steps.append(
+                _run_step(
+                    f"{prefix}_lint",
+                    [*pnpm_cmd, "--dir", str(pkg_dir), "lint"],
+                    cwd=target_root,
+                    check_pytest=False,
+                    step_timeout_sec=step_timeout_sec,
+                    deadline=deadline,
+                    env=isolated_env,
+                )
+            )
+    test_step = _run_frontend_test_step(
+        pnpm_cmd=pnpm_cmd,
+        frontend_dir=pkg_dir,
+        target_root=target_root,
+        scripts=scripts,
+        step_timeout_sec=step_timeout_sec,
+        deadline=deadline,
+        isolated_env=isolated_env,
+    )
+    if prefix != "frontend":
+        test_step["name"] = f"{prefix}_test"
+    out_steps.append(test_step)
+    return out_steps
+
+
+def run_verifier(
+    root: Path,
+    phase: int = 0,
+    strict_clean: bool = False,
+    *,
+    step_timeout_sec: float = 180.0,
+    total_timeout_sec: float = 420.0,
+    commit_sha: str | None = None,
+    frozen_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Execute all deterministic verification gates on ``root`` or frozen ``commit_sha``."""
+    root = root.resolve()
+    deadline = (time.monotonic() + total_timeout_sec) if total_timeout_sec > 0 else None
+    steps: list[dict[str, Any]] = []
+
+    try:
+        snapshot = _git_snapshot(root, timeout_sec=_remaining_budget(deadline))
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        return {
+            "verified_at_utc": datetime.now(UTC).isoformat(),
+            "root": str(root),
+            "phase": phase,
+            "git_sha": None,
+            "source_mode": "frozen_commit_archive" if commit_sha is not None else "worktree",
+            "worktree_dirty": False,
+            "dirty_files": [],
+            "status": "FAILED",
+            "steps": [
+                {
+                    "name": "git_snapshot",
+                    "command": ["git", "-C", str(root), "rev-parse", "HEAD"],
+                    "cwd": str(root),
+                    "status": "FAILED",
+                    "exit_code": 124,
+                    "duration_ms": 0,
+                    "stdout_sha256": _sha256_text(""),
+                    "stderr_sha256": _sha256_text(str(exc)),
+                    "summary": f"TIMED_OUT during git snapshot: {exc}",
+                }
+            ],
+        }
+
+    temp_holder: tempfile.TemporaryDirectory[str] | None = None
+    target_root = root
+    resolved_sha = snapshot["git_sha"]
+    source_mode = "worktree"
+    frozen_tree_sha256: str | None = None
+    isolated_env: dict[str, str] | None = None
+    attached_links: list[Path] = []
+
+    try:
+        if commit_sha is not None:
+            if frozen_dir is not None:
+                dest_dir = frozen_dir.resolve()
+            else:
+                temp_holder = tempfile.TemporaryDirectory(prefix="bv-frozen-")
+                dest_dir = Path(temp_holder.name) / "houseworks"
+            try:
+                mat = materialize_frozen_tree(
+                    root,
+                    commit_sha,
+                    dest_dir,
+                    timeout_sec=_remaining_budget(deadline),
+                )
+            except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                steps.append(
+                    {
+                        "name": "git_commit_archive",
+                        "command": ["git", "-C", str(root), "archive", "--format=tar", commit_sha],
+                        "cwd": str(root),
+                        "status": "FAILED",
+                        "exit_code": 124,
+                        "duration_ms": 0,
+                        "stdout_sha256": _sha256_text(""),
+                        "stderr_sha256": _sha256_text(str(exc)),
+                        "summary": f"TIMED_OUT materializing frozen commit '{commit_sha}': {exc}",
+                    }
+                )
+                return {
+                    "verified_at_utc": datetime.now(UTC).isoformat(),
+                    "root": str(root),
+                    "phase": phase,
+                    "git_sha": None,
+                    "source_mode": "frozen_commit_archive",
+                    "worktree_dirty": snapshot["worktree_dirty"],
+                    "dirty_files": snapshot["dirty_files"],
+                    "status": "FAILED",
+                    "steps": steps,
+                }
+            except (ValueError, RuntimeError) as exc:
+                steps.append(
+                    {
+                        "name": "git_commit_archive",
+                        "command": ["git", "-C", str(root), "archive", "--format=tar", commit_sha],
+                        "cwd": str(root),
+                        "status": "BLOCKED",
+                        "exit_code": 2,
+                        "duration_ms": 0,
+                        "stdout_sha256": _sha256_text(""),
+                        "stderr_sha256": _sha256_text(str(exc)),
+                        "summary": f"Unable to materialize frozen commit '{commit_sha}': {exc}",
+                    }
+                )
+                return {
+                    "verified_at_utc": datetime.now(UTC).isoformat(),
+                    "root": str(root),
+                    "phase": phase,
+                    "git_sha": None,
+                    "source_mode": "frozen_commit_archive",
+                    "worktree_dirty": snapshot["worktree_dirty"],
+                    "dirty_files": snapshot["dirty_files"],
+                    "status": "BLOCKED",
+                    "steps": steps,
+                }
+            target_root = Path(mat["dest_dir"])
+            resolved_sha = mat["candidate_sha"]
+            frozen_tree_sha256 = mat["frozen_tree_sha256"]
+            source_mode = "frozen_commit_archive"
+            isolated_env = _isolated_python_env(root, target_root)
+
+        if strict_clean and (not snapshot["initialized"] or snapshot["worktree_dirty"]):
+            steps.append(
+                {
+                    "name": "git_strict_clean",
+                    "command": ["git", "-C", str(root), "status", "--porcelain"],
+                    "cwd": str(root),
+                    "status": "FAILED",
+                    "exit_code": 1,
+                    "duration_ms": 0,
+                    "stdout_sha256": _sha256_text(""),
+                    "stderr_sha256": _sha256_text(""),
+                    "summary": "Strict clean check failed: repository is uninitialized or has uncommitted changes.",
+                }
+            )
+
+        steps.append(
+            _run_step(
+                "arch_check",
+                [sys.executable, str(target_root / "harness" / "scripts" / "arch_check.py"), "--root", str(target_root), "--json"],
+                cwd=target_root,
+                step_timeout_sec=step_timeout_sec,
+                deadline=deadline,
+                env=isolated_env,
+            )
+        )
+
+        ruff_cmd = _resolve_tool("ruff", python_module="ruff")
+        steps.append(
+            _run_step(
+                "harness_ruff",
+                [*ruff_cmd, "check", "harness"],
+                cwd=target_root,
+                step_timeout_sec=step_timeout_sec,
+                deadline=deadline,
+                env=isolated_env,
+            )
+        )
+
+        pytest_cmd = _resolve_tool("pytest", python_module="pytest")
+        steps.append(
+            _run_step(
+                "harness_pytest",
+                [*pytest_cmd, "harness/tests", "-q"],
+                cwd=target_root,
+                check_pytest=True,
+                step_timeout_sec=step_timeout_sec,
+                deadline=deadline,
+                env=isolated_env,
+            )
+        )
+
+        app_suite_ran = False
+        backend_dir = target_root / "backend"
+        if (backend_dir / "pyproject.toml").is_file():
+            app_suite_ran = True
+            venv_python = _resolve_backend_venv_python(root)
+            if venv_python is not None:
+                steps.append(
+                    _run_step(
+                        "backend_ruff",
+                        [str(venv_python), "-m", "ruff", "check", "."],
+                        cwd=backend_dir,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        env=isolated_env,
+                    )
+                )
+                steps.append(
+                    _run_step(
+                        "backend_pytest",
+                        [str(venv_python), "-m", "pytest", "-q"],
+                        cwd=backend_dir,
+                        check_pytest=True,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        env=isolated_env,
+                    )
+                )
+            elif target_root != root:
+                steps.append(
+                    {
+                        "name": "backend_suite",
+                        "command": ["uv", "run", "--directory", str(backend_dir), "pytest", "-q"],
+                        "cwd": str(target_root),
+                        "status": "BLOCKED",
+                        "exit_code": 2,
+                        "duration_ms": 0,
+                        "stdout_sha256": _sha256_text(""),
+                        "stderr_sha256": _sha256_text(""),
+                        "summary": (
+                            "Frozen commit-archive verification requires an existing backend/.venv in the live root "
+                            "and refuses to run 'uv run' inside the frozen tree."
+                        ),
+                    }
+                )
+            else:
+                uv_cmd = _resolve_tool("uv")
+                steps.append(
+                    _run_step(
+                        "backend_ruff",
+                        [*uv_cmd, "run", "--directory", str(backend_dir), "ruff", "check", "."],
+                        cwd=target_root,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        env=isolated_env,
+                    )
+                )
+                steps.append(
+                    _run_step(
+                        "backend_pytest",
+                        [*uv_cmd, "run", "--directory", str(backend_dir), "pytest", "-q"],
+                        cwd=target_root,
+                        check_pytest=True,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        env=isolated_env,
+                    )
+                )
+
+        is_frozen = target_root != root
+        for prefix, rel_dir in (("root", Path(".")), ("frontend", Path("frontend")), ("worker", Path("worker"))):
+            pkg_dir = target_root if rel_dir == Path(".") else target_root / rel_dir
+            if (pkg_dir / "package.json").is_file():
+                app_suite_ran = True
+                live_pkg_dir = root if rel_dir == Path(".") else root / rel_dir
+                steps.extend(
+                    _run_node_package_checks(
+                        pkg_dir=pkg_dir,
+                        prefix=prefix,
+                        live_pkg_dir=live_pkg_dir,
+                        target_root=target_root,
+                        is_frozen=is_frozen,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        isolated_env=isolated_env,
+                        attached_links=attached_links,
+                    )
+                )
+
+        if phase >= 1 and not app_suite_ran:
+            steps.append(
+                {
+                    "name": "app_suite",
+                    "command": ["pnpm", "test"],
+                    "cwd": str(target_root),
+                    "status": "BLOCKED",
+                    "exit_code": 2,
+                    "duration_ms": 0,
+                    "stdout_sha256": _sha256_text(""),
+                    "stderr_sha256": _sha256_text(""),
+                    "summary": (
+                        f"Required HouseWorks application suite (package.json or backend/pyproject.toml) "
+                        f"missing for phase {phase}."
+                    ),
+                }
+            )
+    finally:
+        for link_path in reversed(attached_links):
+            _detach_dir_link(link_path)
+        if temp_holder is not None:
+            cleanup_readonly_tree(Path(temp_holder.name))
+
+    statuses = {s["status"] for s in steps}
+    if "FAILED" in statuses:
+        overall = "FAILED"
+    elif "BLOCKED" in statuses:
+        overall = "BLOCKED"
+    else:
+        overall = "VERIFIED"
+
+    report: dict[str, Any] = {
+        "verified_at_utc": datetime.now(UTC).isoformat(),
+        "root": str(root),
+        "phase": phase,
+        "git_sha": resolved_sha,
+        "source_mode": source_mode,
+        "worktree_dirty": snapshot["worktree_dirty"],
+        "dirty_files": snapshot["dirty_files"],
+        "status": overall,
+        "steps": steps,
+    }
+    if frozen_tree_sha256 is not None:
+        report["frozen_tree_sha256"] = frozen_tree_sha256
+    return report
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Execute build-verifier checks for houseworks.")
+    parser.add_argument("--root", type=Path, default=REPO_ROOT)
+    parser.add_argument("--phase", type=int, default=0, choices=range(0, 9))
+    parser.add_argument("--strict-clean", action="store_true")
+    parser.add_argument("--commit", type=str, default=None, help="Verify an immutable commit archive instead of worktree.")
+    parser.add_argument("--step-timeout", type=float, default=180.0, help="Per-step timeout in seconds. Default: 180.")
+    parser.add_argument("--total-timeout", type=float, default=420.0, help="Total verifier timeout in seconds. Default: 420.")
+    parser.add_argument("--out", type=Path, default=None, help="Optional JSON output file.")
+    parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    frozen_dir = (args.out.resolve().parent / "frozen" / "houseworks") if (args.commit and args.out) else None
+    report = run_verifier(
+        args.root,
+        phase=args.phase,
+        strict_clean=args.strict_clean,
+        step_timeout_sec=args.step_timeout,
+        total_timeout_sec=args.total_timeout,
+        commit_sha=args.commit,
+        frozen_dir=frozen_dir,
+    )
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"[build_verifier] status={report['status']} phase={report['phase']} "
+            f"mode={report['source_mode']} git_sha={report['git_sha']} dirty={report['worktree_dirty']}"
+        )
+        for step in report["steps"]:
+            print(f"  - {step['name']}: {step['status']} (exit={step['exit_code']}, {step['duration_ms']}ms)")
+
+    if report["status"] == "VERIFIED":
+        return 0
+    if report["status"] == "BLOCKED":
+        return 2
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
