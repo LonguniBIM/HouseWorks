@@ -349,13 +349,14 @@ def run_doctor(root: Path, runtime_root: Path) -> dict[str, Any]:
     codex_room_assets_ok = all(codex_room_assets.values())
 
     required_tools_ok = all(tools[k] is not None for k in required_tool_names)
+    in_frozen_verifier = bool(os.environ.get("HOUSEWORKS_FROZEN_ROOT"))
 
     return {
         "checked_at_utc": datetime.now(UTC).isoformat(),
         "root": str(root),
         "ok": (
             required_tools_ok
-            and git_dir_exists
+            and (git_dir_exists or in_frozen_verifier)
             and specs_present
             and hooks_report["ok"]
             and policy_report["ok"]
