@@ -10,7 +10,7 @@ import {
 describe("FixedClock", () => {
   it("tracks deterministic millisecond timestamps and advances monotonically", () => {
     const clock = new FixedClock(SYNTHETIC_BASELINE_EPOCH_MS);
-    expect(clock.nowMs()).toBe(Date.UTC(2026, 8, 15, 1, 0, 0, 0));
+    expect(clock.nowMs()).toBe(1_789_434_000_000);
 
     const advanced = clock.advanceMs(90_000);
     expect(advanced).toBe(SYNTHETIC_BASELINE_EPOCH_MS + 90_000);

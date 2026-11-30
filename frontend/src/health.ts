@@ -20,7 +20,12 @@ export async function fetchHealth(
     throw new Error(`Health check failed with status ${response.status}`);
   }
 
-  const payload = (await response.json()) as Partial<WorkerHealthResponse>;
+  let payload: Partial<WorkerHealthResponse>;
+  try {
+    payload = (await response.json()) as Partial<WorkerHealthResponse>;
+  } catch {
+    throw new Error("Invalid JSON response from /api/health");
+  }
   if (
     typeof payload.ok !== "boolean" ||
     typeof payload.service !== "string" ||

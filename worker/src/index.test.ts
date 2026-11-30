@@ -26,13 +26,19 @@ describe("Worker same-origin health endpoint", () => {
     });
   });
 
-  it("returns 404 NOT_FOUND for unknown routes", async () => {
+  it("returns 404 NOT_FOUND for unknown routes and non-GET requests", async () => {
     const worker = createWorkerHandler({ clock: new FixedClock(1_000) });
     const response = await worker.fetch(new Request("https://local.houseworks.test/api/unknown"));
 
     expect(response.status).toBe(404);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
     const body = (await response.json()) as { ok: boolean; error: string };
     expect(body).toEqual({ ok: false, error: "NOT_FOUND" });
+
+    const postHealth = await worker.fetch(
+      new Request("https://local.houseworks.test/api/health", { method: "POST" }),
+    );
+    expect(postHealth.status).toBe(404);
   });
 });

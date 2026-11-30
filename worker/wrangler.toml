@@ -4,4 +4,3 @@ compatibility_date = "2026-11-01"
 
 [vars]
 APP_MODE = "local-baseline"
-EVIDENCE_BUCKET_PRIVATE = "true"
