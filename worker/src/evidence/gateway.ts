@@ -1,6 +1,6 @@
 import type { Clock } from "@houseworks/domain";
 import { parseSessionCookie, type SessionManager } from "../auth/session.js";
-import type { EvidenceLifecycleStore } from "../retention/contracts.js";
+import { ALLOWED_EVIDENCE_MIME_TYPES, type EvidenceLifecycleStore } from "../retention/contracts.js";
 
 export interface RedactedAuditEvent {
   timestampMs: number;
@@ -79,7 +79,14 @@ export async function handleEvidenceRead(
     return noStoreJson({ ok: false, error: "FORBIDDEN" }, 403);
   }
 
-  if (obj.purgedAtMs !== null || (obj.photoDueAtMs !== null && nowMs >= obj.photoDueAtMs)) {
+  if (!ALLOWED_EVIDENCE_MIME_TYPES.has(obj.mimeType)) {
+    emitLog(415, "UNSUPPORTED_MEDIA_TYPE", session.role);
+    return noStoreJson({ ok: false, error: "UNSUPPORTED_MEDIA_TYPE" }, 415);
+  }
+
+  const occ = deps.evidenceStore.getOccurrence(obj.occurrenceId);
+  const effectiveDueAtMs = obj.photoDueAtMs ?? occ?.finalReview?.photoDueAtMs ?? null;
+  if (obj.purgedAtMs !== null || (effectiveDueAtMs !== null && nowMs >= effectiveDueAtMs)) {
     emitLog(410, "RETENTION_EXPIRED", session.role);
     return noStoreJson({ ok: false, error: "EVIDENCE_RETENTION_EXPIRED" }, 410);
   }
@@ -95,6 +102,7 @@ export async function handleEvidenceRead(
       Pragma: "no-cache",
       Vary: "Cookie",
       "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox",
     },
   });
 }
