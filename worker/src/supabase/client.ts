@@ -28,6 +28,12 @@ export interface StorageMutationResult {
   error?: string;
 }
 
+export interface RestQueryResult<T> {
+  ok: boolean;
+  status: number;
+  data?: T;
+}
+
 function normalizeSafeStoragePath(storagePath: string): string {
   const trimmed = storagePath.trim();
   if (!trimmed || trimmed.startsWith("/") || trimmed.includes("..") || trimmed.includes("\\")) {
@@ -56,12 +62,19 @@ export class SupabaseGatewayClient {
     }
     this.baseUrl = config.supabaseUrl.replace(/\/+$/, "");
     this.serviceRoleKey = config.serviceRoleKey;
-    this.anonKey = config.anonKey?.trim() || config.serviceRoleKey;
+    this.anonKey = config.anonKey?.trim() || "";
     this.evidenceBucket = encodeURIComponent(config.evidenceBucket.trim());
     this.fetchFn = config.fetchFn ?? fetch;
   }
 
   async signInParentWithPassword(email: string, password: string): Promise<ParentAuthResult> {
+    if (!this.anonKey) {
+      return {
+        ok: false,
+        status: 500,
+        error: "SUPABASE_ANON_KEY_REQUIRED",
+      };
+    }
     const response = await this.fetchFn(`${this.baseUrl}/auth/v1/token?grant_type=password`, {
       method: "POST",
       headers: {
@@ -91,7 +104,7 @@ export class SupabaseGatewayClient {
     return { ok: true, status: 200, userId };
   }
 
-  async callRpc<T>(fnName: string, params: Record<string, unknown>): Promise<{ ok: boolean; status: number; data?: T }> {
+  async callRpc<T>(fnName: string, params: Record<string, unknown>): Promise<RestQueryResult<T>> {
     const safeFn = encodeURIComponent(fnName);
     const response = await this.fetchFn(`${this.baseUrl}/rest/v1/rpc/${safeFn}`, {
       method: "POST",
@@ -108,6 +121,69 @@ export class SupabaseGatewayClient {
     }
     const data = (await response.json()) as T;
     return { ok: true, status: response.status, data };
+  }
+
+  async restSelect<T>(table: string, queryString: string): Promise<RestQueryResult<T[]>> {
+    const safeTable = encodeURIComponent(table);
+    const response = await this.fetchFn(`${this.baseUrl}/rest/v1/${safeTable}?${queryString}`, {
+      method: "GET",
+      headers: {
+        apikey: this.serviceRoleKey,
+        Authorization: `Bearer ${this.serviceRoleKey}`,
+      },
+    });
+    if (!response.ok) {
+      return { ok: false, status: response.status };
+    }
+    const data = (await response.json()) as T[];
+    return { ok: true, status: response.status, data };
+  }
+
+  async restUpsert(
+    table: string,
+    row: Record<string, unknown>,
+    onConflict: string,
+  ): Promise<StorageMutationResult> {
+    const safeTable = encodeURIComponent(table);
+    const response = await this.fetchFn(
+      `${this.baseUrl}/rest/v1/${safeTable}?on_conflict=${encodeURIComponent(onConflict)}`,
+      {
+        method: "POST",
+        headers: {
+          apikey: this.serviceRoleKey,
+          Authorization: `Bearer ${this.serviceRoleKey}`,
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates,return=minimal",
+        },
+        body: JSON.stringify(row),
+      },
+    );
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: "REST_UPSERT_FAILED" };
+    }
+    return { ok: true, status: response.status };
+  }
+
+  async restPatch(
+    table: string,
+    queryString: string,
+    patch: Record<string, unknown>,
+  ): Promise<StorageMutationResult> {
+    const safeTable = encodeURIComponent(table);
+    const response = await this.fetchFn(`${this.baseUrl}/rest/v1/${safeTable}?${queryString}`, {
+      method: "PATCH",
+      headers: {
+        apikey: this.serviceRoleKey,
+        Authorization: `Bearer ${this.serviceRoleKey}`,
+        "Content-Type": "application/json",
+        Prefer: "return=minimal",
+      },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: "REST_PATCH_FAILED" };
+    }
+    return { ok: true, status: response.status };
   }
 
   async uploadPrivateObject(
