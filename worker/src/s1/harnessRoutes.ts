@@ -697,6 +697,7 @@ export class PostgresS1Store implements S1PersistenceStore {
         retention_completed: record.retentionCompleted,
       },
       "occurrence_id",
+      { ignoreDuplicates: true },
     );
     if (!res.ok) {
       throw new Error("Failed to seed occurrence");

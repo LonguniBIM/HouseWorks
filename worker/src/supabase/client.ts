@@ -143,8 +143,12 @@ export class SupabaseGatewayClient {
     table: string,
     row: Record<string, unknown>,
     onConflict: string,
+    options?: { ignoreDuplicates?: boolean },
   ): Promise<StorageMutationResult> {
     const safeTable = encodeURIComponent(table);
+    const prefer = options?.ignoreDuplicates
+      ? "resolution=ignore-duplicates,return=minimal"
+      : "resolution=merge-duplicates,return=minimal";
     const response = await this.fetchFn(
       `${this.baseUrl}/rest/v1/${safeTable}?on_conflict=${encodeURIComponent(onConflict)}`,
       {
@@ -153,7 +157,7 @@ export class SupabaseGatewayClient {
           apikey: this.serviceRoleKey,
           Authorization: `Bearer ${this.serviceRoleKey}`,
           "Content-Type": "application/json",
-          Prefer: "resolution=merge-duplicates,return=minimal",
+          Prefer: prefer,
         },
         body: JSON.stringify(row),
       },

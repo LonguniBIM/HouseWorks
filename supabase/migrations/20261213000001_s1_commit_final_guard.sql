@@ -9,7 +9,7 @@ CREATE OR REPLACE FUNCTION commit_evidence_intent(
 RETURNS BOOLEAN
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, pg_temp
+SET search_path = public, extensions, pg_temp
 AS $$
 DECLARE
   v_intent evidence_intents%ROWTYPE;
@@ -162,7 +162,7 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, pg_temp
+SET search_path = public, extensions, pg_temp
 AS $$
 DECLARE
   v_dp_key TEXT := 'dp:' || p_device_id || ':' || p_child_id;

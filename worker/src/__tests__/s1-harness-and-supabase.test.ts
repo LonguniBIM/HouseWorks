@@ -1027,6 +1027,50 @@ describe("Cross-isolate PostgresS1Store RPCs, Cron retry & orphan deletion (P1-F
     );
     expect(badOrigin.status).toBe(403);
 
+    const badCsrf = await fetchWorker.fetch(
+      new Request(`${ORIGIN}/api/s1/benchmark/pin`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": "wrong-csrf-token" },
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(badCsrf.status).toBe(403);
+    expect(((await badCsrf.json()) as { error: string }).error).toBe("CSRF_TOKEN_INVALID");
+
+    const badMime = await fetchWorker.fetch(
+      new Request(`${ORIGIN}/api/s1/evidence/upload`, {
+        method: "POST",
+        headers: {
+          Origin: ORIGIN,
+          Cookie: parentCookie,
+          "X-CSRF-Token": parentCsrf,
+          "Content-Type": "text/html",
+          "X-Occurrence-Id": "occ-read",
+        },
+        body: new TextEncoder().encode("<script>alert(1)</script>"),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(badMime.status).toBe(415);
+    expect(((await badMime.json()) as { error: string }).error).toBe("UNSUPPORTED_MEDIA_TYPE");
+
+    const emptyUpload = await fetchWorker.fetch(
+      new Request(`${ORIGIN}/api/s1/evidence/upload`, {
+        method: "POST",
+        headers: {
+          Origin: ORIGIN,
+          Cookie: parentCookie,
+          "X-CSRF-Token": parentCsrf,
+          "Content-Type": "image/jpeg",
+          "X-Occurrence-Id": "occ-read",
+        },
+        body: new Uint8Array(0),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(emptyUpload.status).toBe(400);
+    expect(((await emptyUpload.json()) as { error: string }).error).toBe("INVALID_EVIDENCE_SIZE");
+
     const goodUp = await fetchWorker.fetch(
       new Request(`${ORIGIN}/api/s1/evidence/upload`, {
         method: "POST",
@@ -1072,5 +1116,24 @@ describe("Cross-isolate PostgresS1Store RPCs, Cron retry & orphan deletion (P1-F
       { APP_MODE: "s1-nonprod" },
     );
     expect(childBench.status).toBe(403);
+
+    const childFinalize = await fetchWorker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: childCookie, "X-CSRF-Token": childCsrf, "Content-Type": "application/json" },
+        body: JSON.stringify({ occurrenceId: "occ-read", expectedVersion: 1, outcome: "APPROVED" }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(childFinalize.status).toBe(403);
+
+    const childRetention = await fetchWorker.fetch(
+      new Request(`${ORIGIN}/api/s1/retention/run-now`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: childCookie, "X-CSRF-Token": childCsrf },
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(childRetention.status).toBe(403);
   });
 });
