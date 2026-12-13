@@ -37,6 +37,16 @@ const MIN_OVERRIDE_SEC = 60;
 const MAX_OVERRIDE_SEC = 259_200; // 72h cap (ED-12 / A20)
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 
+function resolveOptionalSafeId(raw: unknown, defaultValue: string): string | null {
+  if (raw === undefined) {
+    return defaultValue;
+  }
+  if (typeof raw === "string" && SAFE_ID_RE.test(raw)) {
+    return raw;
+  }
+  return null;
+}
+
 const ALLOWED_OUTCOMES = new Set<FinalOutcome>([
   "APPROVED_FULL",
   "ACCEPTED_INCOMPLETE",
@@ -55,6 +65,12 @@ export interface S1DeviceRecord {
   householdId: string;
   sessionVersion: number;
   revokedAtMs: number | null;
+}
+
+export interface S1DeviceBumpResult {
+  applied: boolean;
+  nextVersion: number | null;
+  reason: "OK" | "DEVICE_REVOKED" | "SESSION_VERSION_CONFLICT";
 }
 
 export interface S1FinalReviewJson {
@@ -152,6 +168,11 @@ export interface S1PersistenceStore extends PinThrottleStore {
   }): Promise<S1PinVerifyOutcome>;
   getDevice(deviceEnrollmentId: string): Promise<S1DeviceRecord | null>;
   saveDevice(record: S1DeviceRecord): Promise<void>;
+  bumpDeviceSessionVersionAtomic(
+    deviceEnrollmentId: string,
+    expectedVersion: number,
+    nowMs: number,
+  ): Promise<S1DeviceBumpResult>;
   getSessionByHash(tokenHashHex: string): Promise<SessionRecord | null>;
   saveSession(record: SessionRecord): Promise<void>;
   revokeActiveParentSessions(deviceEnrollmentId: string, revokedAtMs: number): Promise<void>;
@@ -245,6 +266,28 @@ export class InMemoryS1Store implements S1PersistenceStore {
 
   async saveDevice(record: S1DeviceRecord): Promise<void> {
     this.devices.set(record.deviceEnrollmentId, { ...record });
+  }
+
+  async bumpDeviceSessionVersionAtomic(
+    deviceEnrollmentId: string,
+    expectedVersion: number,
+    nowMs: number,
+  ): Promise<S1DeviceBumpResult> {
+    const device = this.devices.get(deviceEnrollmentId);
+    if (!device || device.revokedAtMs !== null) {
+      return { applied: false, nextVersion: null, reason: "DEVICE_REVOKED" };
+    }
+    if (device.sessionVersion !== expectedVersion) {
+      return { applied: false, nextVersion: device.sessionVersion, reason: "SESSION_VERSION_CONFLICT" };
+    }
+    const nextVersion = device.sessionVersion + 1;
+    this.devices.set(deviceEnrollmentId, { ...device, sessionVersion: nextVersion });
+    for (const [hash, sess] of this.sessions.entries()) {
+      if (sess.deviceEnrollmentId === deviceEnrollmentId && sess.role === "parent" && sess.revokedAtMs === null) {
+        this.sessions.set(hash, { ...sess, revokedAtMs: nowMs });
+      }
+    }
+    return { applied: true, nextVersion, reason: "OK" };
   }
 
   async getSessionByHash(tokenHashHex: string): Promise<SessionRecord | null> {
@@ -558,6 +601,33 @@ export class PostgresS1Store implements S1PersistenceStore {
     if (!res.ok) {
       throw new Error("Failed to persist device enrollment");
     }
+  }
+
+  async bumpDeviceSessionVersionAtomic(
+    deviceEnrollmentId: string,
+    expectedVersion: number,
+    nowMs: number,
+  ): Promise<S1DeviceBumpResult> {
+    const res = await this.supabase.callRpc<
+      Array<{
+        applied: boolean;
+        next_version: number | null;
+        reason: "OK" | "DEVICE_REVOKED" | "SESSION_VERSION_CONFLICT";
+      }>
+    >("s1_bump_device_session_version", {
+      p_device_id: deviceEnrollmentId,
+      p_expected_version: expectedVersion,
+      p_now_ms: nowMs,
+    });
+    if (!res.ok || !res.data?.[0]) {
+      throw new Error("Failed to atomically bump device session version");
+    }
+    const row = res.data[0];
+    return {
+      applied: Boolean(row.applied),
+      nextVersion: row.next_version === null ? null : Number(row.next_version),
+      reason: row.reason,
+    };
   }
 
   async getSessionByHash(tokenHashHex: string): Promise<SessionRecord | null> {
@@ -1305,10 +1375,10 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       }
       const email = typeof body.email === "string" ? body.email.trim() : "";
       const password = typeof body.password === "string" ? body.password : "";
-      const deviceEnrollmentId =
-        typeof body.deviceEnrollmentId === "string" && SAFE_ID_RE.test(body.deviceEnrollmentId)
-          ? body.deviceEnrollmentId
-          : "s1-shared-ipad-01";
+      const deviceEnrollmentId = resolveOptionalSafeId(body.deviceEnrollmentId, "s1-shared-ipad-01");
+      if (!deviceEnrollmentId) {
+        return noStoreJson({ ok: false, error: "INVALID_IDENTIFIER" }, 400);
+      }
 
       if (!email || !password) {
         return noStoreJson({ ok: false, error: "CREDENTIALS_REQUIRED" }, 400);
@@ -1469,14 +1539,18 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         return noStoreJson({ ok: false, error: "INVALID_PIN" }, 401);
       }
 
-      const device = await deps.store.getDevice(auth.session.deviceEnrollmentId);
-      if (!device || device.revokedAtMs !== null) {
+      const bump = await deps.store.bumpDeviceSessionVersionAtomic(
+        auth.session.deviceEnrollmentId,
+        auth.session.sessionVersion,
+        nowMs,
+      );
+      if (bump.reason === "DEVICE_REVOKED") {
         return noStoreJson({ ok: false, error: "DEVICE_REVOKED" }, 403);
       }
-
-      const nextVersion = device.sessionVersion + 1;
-      await deps.store.saveDevice({ ...device, sessionVersion: nextVersion });
-      await deps.store.revokeActiveParentSessions(device.deviceEnrollmentId, nowMs);
+      if (!bump.applied || bump.nextVersion === null) {
+        return noStoreJson({ ok: false, error: "SESSION_VERSION_CONFLICT" }, 409);
+      }
+      const nextVersion = bump.nextVersion;
 
       const childToken = generateHex(32);
       const rawChildCsrf = generateHex(24);
@@ -1485,7 +1559,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         tokenHashHex: await sha256Hex(childToken),
         csrfToken: await sha256Hex(rawChildCsrf),
         householdId: auth.session.householdId,
-        deviceEnrollmentId: device.deviceEnrollmentId,
+        deviceEnrollmentId: auth.session.deviceEnrollmentId,
         role: "child",
         childProfileId,
         parentUserId: null,
@@ -1701,10 +1775,10 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (!body) {
         return noStoreJson({ ok: false, error: "INVALID_JSON" }, 400);
       }
-      const occurrenceId =
-        typeof body.occurrenceId === "string" && SAFE_ID_RE.test(body.occurrenceId)
-          ? body.occurrenceId
-          : "s1-occ-default";
+      const occurrenceId = resolveOptionalSafeId(body.occurrenceId, "s1-occ-default");
+      if (!occurrenceId) {
+        return noStoreJson({ ok: false, error: "INVALID_IDENTIFIER" }, 400);
+      }
       const beforeObjectIds = Array.isArray(body.beforeObjectIds)
         ? body.beforeObjectIds.filter((item): item is string => typeof item === "string")
         : [];
@@ -1817,10 +1891,10 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (!body) {
         return noStoreJson({ ok: false, error: "INVALID_JSON" }, 400);
       }
-      const occurrenceId =
-        typeof body.occurrenceId === "string" && SAFE_ID_RE.test(body.occurrenceId)
-          ? body.occurrenceId
-          : "s1-occ-default";
+      const occurrenceId = resolveOptionalSafeId(body.occurrenceId, "s1-occ-default");
+      if (!occurrenceId) {
+        return noStoreJson({ ok: false, error: "INVALID_IDENTIFIER" }, 400);
+      }
       const afterObjectIds = Array.isArray(body.afterObjectIds)
         ? body.afterObjectIds.filter((item): item is string => typeof item === "string")
         : [];
@@ -1899,10 +1973,10 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (!body) {
         return noStoreJson({ ok: false, error: "INVALID_JSON" }, 400);
       }
-      const occurrenceId =
-        typeof body.occurrenceId === "string" && SAFE_ID_RE.test(body.occurrenceId)
-          ? body.occurrenceId
-          : "s1-occ-default";
+      const occurrenceId = resolveOptionalSafeId(body.occurrenceId, "s1-occ-default");
+      if (!occurrenceId) {
+        return noStoreJson({ ok: false, error: "INVALID_IDENTIFIER" }, 400);
+      }
       const idempotencyKey =
         typeof body.idempotencyKey === "string" && body.idempotencyKey.trim().length > 0
           ? body.idempotencyKey.trim()

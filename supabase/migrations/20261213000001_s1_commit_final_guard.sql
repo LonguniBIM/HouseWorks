@@ -366,9 +366,57 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION s1_bump_device_session_version(
+  p_device_id TEXT,
+  p_expected_version INTEGER,
+  p_now_ms BIGINT
+)
+RETURNS TABLE (
+  applied BOOLEAN,
+  next_version INTEGER,
+  reason TEXT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, pg_temp
+AS $$
+DECLARE
+  v_device s1_devices%ROWTYPE;
+BEGIN
+  SELECT * INTO v_device
+  FROM s1_devices
+  WHERE device_enrollment_id = p_device_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_device.revoked_at_ms IS NOT NULL THEN
+    RETURN QUERY SELECT FALSE, NULL::INTEGER, 'DEVICE_REVOKED'::TEXT;
+    RETURN;
+  END IF;
+
+  IF v_device.session_version <> p_expected_version THEN
+    RETURN QUERY SELECT FALSE, v_device.session_version, 'SESSION_VERSION_CONFLICT'::TEXT;
+    RETURN;
+  END IF;
+
+  UPDATE s1_devices
+  SET session_version = v_device.session_version + 1
+  WHERE device_enrollment_id = p_device_id
+  RETURNING * INTO v_device;
+
+  UPDATE s1_sessions
+  SET revoked_at_ms = p_now_ms
+  WHERE device_enrollment_id = p_device_id
+    AND role = 'parent'
+    AND revoked_at_ms IS NULL;
+
+  RETURN QUERY SELECT TRUE, v_device.session_version, 'OK'::TEXT;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION s1_verify_child_pin_with_throttle(TEXT, TEXT, TEXT, BIGINT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION s1_commit_evidence_object(TEXT, TEXT, BIGINT) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION s1_transition_occurrence(TEXT, INTEGER, TEXT, BIGINT, INTEGER, BIGINT, BIGINT, JSONB, BIGINT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION s1_bump_device_session_version(TEXT, INTEGER, BIGINT) FROM PUBLIC, anon, authenticated;
 
 DO $$
 BEGIN
@@ -377,5 +425,6 @@ BEGIN
     GRANT EXECUTE ON FUNCTION s1_verify_child_pin_with_throttle(TEXT, TEXT, TEXT, BIGINT) TO service_role;
     GRANT EXECUTE ON FUNCTION s1_commit_evidence_object(TEXT, TEXT, BIGINT) TO service_role;
     GRANT EXECUTE ON FUNCTION s1_transition_occurrence(TEXT, INTEGER, TEXT, BIGINT, INTEGER, BIGINT, BIGINT, JSONB, BIGINT) TO service_role;
+    GRANT EXECUTE ON FUNCTION s1_bump_device_session_version(TEXT, INTEGER, BIGINT) TO service_role;
   END IF;
 END $$;

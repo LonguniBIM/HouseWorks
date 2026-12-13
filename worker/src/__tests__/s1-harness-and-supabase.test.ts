@@ -241,6 +241,36 @@ async function createFakeSupabaseFetch(options?: {
           { status: 200 },
         );
       }
+
+      if (fnName === "s1_bump_device_session_version") {
+        const deviceId = String(args.p_device_id);
+        const expectedVer = Number(args.p_expected_version);
+        const nowMs = Number(args.p_now_ms);
+        const device = tables.s1_devices.get(deviceId);
+        if (!device || device.revoked_at_ms !== null) {
+          return new Response(
+            JSON.stringify([{ applied: false, next_version: null, reason: "DEVICE_REVOKED" }]),
+            { status: 200 },
+          );
+        }
+        if (Number(device.session_version) !== expectedVer) {
+          return new Response(
+            JSON.stringify([{ applied: false, next_version: device.session_version, reason: "SESSION_VERSION_CONFLICT" }]),
+            { status: 200 },
+          );
+        }
+        const nextVer = Number(device.session_version) + 1;
+        tables.s1_devices.set(deviceId, { ...device, session_version: nextVer });
+        for (const [k, s] of tables.s1_sessions.entries()) {
+          if (s.device_enrollment_id === deviceId && s.role === "parent" && s.revoked_at_ms === null) {
+            tables.s1_sessions.set(k, { ...s, revoked_at_ms: nowMs });
+          }
+        }
+        return new Response(
+          JSON.stringify([{ applied: true, next_version: nextVer, reason: "OK" }]),
+          { status: 200 },
+        );
+      }
     }
 
     if (url.pathname.startsWith("/rest/v1/")) {
@@ -256,7 +286,14 @@ async function createFakeSupabaseFetch(options?: {
       }
       if (method === "POST") {
         const row = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        store.set(rowKey(table, row), row);
+        const key = rowKey(table, row);
+        const preferHeader =
+          init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)
+            ? String((init.headers as Record<string, string>).Prefer ?? "")
+            : "";
+        if (!(preferHeader.includes("ignore-duplicates") && store.has(key))) {
+          store.set(key, row);
+        }
         return new Response("", { status: 201 });
       }
       if (method === "PATCH") {
@@ -1135,5 +1172,130 @@ describe("Cross-isolate PostgresS1Store RPCs, Cron retry & orphan deletion (P1-F
       { APP_MODE: "s1-nonprod" },
     );
     expect(childRetention.status).toBe(403);
+  });
+
+  it("enforces atomic switch-child CAS and rejects malformed IDs with 400 INVALID_IDENTIFIER (P1-COR-R4-01/02/04)", async () => {
+    const store = new InMemoryS1Store();
+    const expectedDigest = await computePepperedPinDigest(SYNTHETIC_DEV_PIN, TEST_PEPPER);
+    for (const child of SYNTHETIC_CHILD_PROFILES) {
+      store.setChildPinDigest(child.childProfileId, expectedDigest);
+    }
+    const clock = { nowMs: () => BASE_NOW_MS };
+    const deps = createS1DepsFromEnv({
+      env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER },
+      clock,
+      inMemoryStore: store,
+    });
+    deps.parentVerifier = async () => ({ ok: true, userId: "parent-uuid-01" });
+    const worker = createWorkerHandler({ clock, s1Store: store, s1Deps: deps });
+
+    const badDeviceLogin = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/auth/parent-login`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "parent-dev@houseworks.test",
+          password: "valid-password",
+          deviceEnrollmentId: "bad.dev.id",
+        }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(badDeviceLogin.status).toBe(400);
+    expect(((await badDeviceLogin.json()) as { error: string }).error).toBe("INVALID_IDENTIFIER");
+
+    const loginRes = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/auth/parent-login`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "parent-dev@houseworks.test",
+          password: "valid-password",
+          deviceEnrollmentId: "dev-cas-01",
+        }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(loginRes.status).toBe(200);
+    const parentCookie = extractCookieValue(loginRes.headers.get("Set-Cookie"));
+    const parentCsrf = ((await loginRes.json()) as { csrfToken: string }).csrfToken;
+
+    const badStart = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/start`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": parentCsrf, "Content-Type": "application/json" },
+        body: JSON.stringify({ occurrenceId: "bad.id", beforeObjectIds: [] }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(badStart.status).toBe(400);
+    expect(((await badStart.json()) as { error: string }).error).toBe("INVALID_IDENTIFIER");
+    expect(await store.getOccurrence("s1-occ-default")).toBeNull();
+
+    const badSubmit = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/submit`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": parentCsrf, "Content-Type": "application/json" },
+        body: JSON.stringify({ occurrenceId: "bad.id", afterObjectIds: [] }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(badSubmit.status).toBe(400);
+    expect(((await badSubmit.json()) as { error: string }).error).toBe("INVALID_IDENTIFIER");
+
+    const badFinalize = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": parentCsrf, "Content-Type": "application/json" },
+        body: JSON.stringify({ occurrenceId: 12345, outcome: "APPROVED_FULL" }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(badFinalize.status).toBe(400);
+    expect(((await badFinalize.json()) as { error: string }).error).toBe("INVALID_IDENTIFIER");
+
+    const [switchA, switchB] = await Promise.all([
+      worker.fetch(
+        new Request(`${ORIGIN}/api/s1/auth/switch-child`, {
+          method: "POST",
+          headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": parentCsrf, "Content-Type": "application/json" },
+          body: JSON.stringify({ childProfileId: SYNTHETIC_CHILD_PROFILES[0].childProfileId, pin: SYNTHETIC_DEV_PIN }),
+        }),
+        { APP_MODE: "s1-nonprod" },
+      ),
+      worker.fetch(
+        new Request(`${ORIGIN}/api/s1/auth/switch-child`, {
+          method: "POST",
+          headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": parentCsrf, "Content-Type": "application/json" },
+          body: JSON.stringify({ childProfileId: SYNTHETIC_CHILD_PROFILES[1].childProfileId, pin: SYNTHETIC_DEV_PIN }),
+        }),
+        { APP_MODE: "s1-nonprod" },
+      ),
+    ]);
+    const statuses = [switchA.status, switchB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+
+    const { fakeFetch } = await createFakeSupabaseFetch();
+    const pgSupabase = new SupabaseGatewayClient({
+      supabaseUrl: "https://example-nonprod.supabase.co",
+      serviceRoleKey: "srk-test",
+      anonKey: "anon-test",
+      evidenceBucket: "houseworks-evidence-private",
+      fetchFn: fakeFetch,
+    });
+    const pgStore = new PostgresS1Store(pgSupabase);
+    await pgStore.saveDevice({
+      deviceEnrollmentId: "pg-dev-cas",
+      householdId: SYNTHETIC_HOUSEHOLD.householdId,
+      sessionVersion: 1,
+      revokedAtMs: null,
+    });
+    const [pgA, pgB] = await Promise.all([
+      pgStore.bumpDeviceSessionVersionAtomic("pg-dev-cas", 1, BASE_NOW_MS + 10),
+      pgStore.bumpDeviceSessionVersionAtomic("pg-dev-cas", 1, BASE_NOW_MS + 11),
+    ]);
+    expect([pgA.applied, pgB.applied].sort()).toEqual([false, true]);
+    const conflictResult = pgA.applied ? pgB : pgA;
+    expect(conflictResult.reason).toBe("SESSION_VERSION_CONFLICT");
   });
 });
