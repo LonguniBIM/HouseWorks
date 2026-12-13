@@ -15,7 +15,6 @@ import {
   parseSessionCookie,
   PinThrottleController,
   sha256Hex,
-  validateMutationOriginAndCsrf,
   type PinThrottleRecord,
   type PinThrottleStore,
   type SessionRecord,
@@ -81,6 +80,7 @@ export interface S1OccurrenceRecord {
   serverStartedAtMs: number | null;
   durationSec: number | null;
   deadlineAtMs: number | null;
+  submittedAtMs: number | null;
   finalReview: S1FinalReviewJson | null;
   photoDueAtMs: number | null;
   retentionCompleted: boolean;
@@ -114,21 +114,57 @@ export interface S1IdempotencyRecord {
   responsePayload: Record<string, unknown>;
 }
 
+export interface S1PinVerifyOutcome {
+  allowed: boolean;
+  matched: boolean;
+  lockedUntilMs: number | null;
+  reason: string;
+}
+
+export interface S1OccurrenceTransitionInput {
+  occurrenceId: string;
+  expectedVersion: number | null;
+  nextState: S1OccurrenceRecord["handlingState"];
+  serverStartedAtMs?: number | null;
+  durationSec?: number | null;
+  deadlineAtMs?: number | null;
+  submittedAtMs?: number | null;
+  finalReview?: S1FinalReviewJson | null;
+  photoDueAtMs?: number | null;
+}
+
+export interface S1OccurrenceTransitionResult {
+  applied: boolean;
+  conflictCode: "OK" | "OCCURRENCE_NOT_FOUND" | "ALREADY_FINALIZED" | "VERSION_CONFLICT";
+  currentVersion: number;
+  handlingState: S1OccurrenceRecord["handlingState"] | null;
+  finalReview: S1FinalReviewJson | null;
+  photoDueAtMs: number | null;
+}
+
 export interface S1PersistenceStore extends PinThrottleStore {
   isAuthorizedParent(userId: string, email: string): Promise<boolean>;
+  verifyChildPinWithThrottle(params: {
+    deviceEnrollmentId: string;
+    childProfileId: string;
+    pepperedDigest: string;
+    nowMs: number;
+  }): Promise<S1PinVerifyOutcome>;
   getDevice(deviceEnrollmentId: string): Promise<S1DeviceRecord | null>;
   saveDevice(record: S1DeviceRecord): Promise<void>;
   getSessionByHash(tokenHashHex: string): Promise<SessionRecord | null>;
   saveSession(record: SessionRecord): Promise<void>;
   revokeActiveParentSessions(deviceEnrollmentId: string, revokedAtMs: number): Promise<void>;
   getOccurrence(occurrenceId: string): Promise<S1OccurrenceRecord | null>;
-  saveOccurrence(record: S1OccurrenceRecord): Promise<void>;
+  saveOccurrenceIfAbsent(record: S1OccurrenceRecord): Promise<void>;
+  markOccurrenceRetentionCompleted(occurrenceId: string): Promise<void>;
+  compareAndSwapOccurrence(input: S1OccurrenceTransitionInput): Promise<S1OccurrenceTransitionResult>;
   listOccurrencesPendingRetention(): Promise<S1OccurrenceRecord[]>;
   getEvidenceObject(objectId: string): Promise<S1EvidenceObjectRecord | null>;
   saveEvidenceObject(record: S1EvidenceObjectRecord): Promise<void>;
+  commitEvidenceObjectAtomic(objectId: string, occurrenceId: string, nowMs: number): Promise<boolean>;
   listEvidenceForOccurrence(occurrenceId: string): Promise<S1EvidenceObjectRecord[]>;
   listExpiredOpenIntents(nowMs: number): Promise<S1EvidenceObjectRecord[]>;
-  setPhotoDueAtForOccurrence(occurrenceId: string, dueAtMs: number): Promise<void>;
   markObjectPurged(objectId: string, purgedAtMs: number): Promise<void>;
   markOrphanExpiredAndPurged(objectId: string, purgedAtMs: number): Promise<void>;
   getIdempotency(actorScope: string, commandKind: string, idempotencyKey: string): Promise<S1IdempotencyRecord | null>;
@@ -137,6 +173,7 @@ export interface S1PersistenceStore extends PinThrottleStore {
 
 /**
  * In-memory S1 persistence store for local Vitest suites only.
+ * Never embeds hardcoded PIN secrets in production paths.
  */
 export class InMemoryS1Store implements S1PersistenceStore {
   private readonly throttles = new InMemoryPinThrottleStore();
@@ -146,9 +183,14 @@ export class InMemoryS1Store implements S1PersistenceStore {
   private readonly objects = new Map<string, S1EvidenceObjectRecord>();
   private readonly idempotency = new Map<string, S1IdempotencyRecord>();
   private readonly authorizedParentIds = new Set<string>(["parent-dev-01", "parent-uuid-01"]);
+  private readonly expectedPinDigests = new Map<string, string>();
 
   allowParentUser(userId: string): void {
     this.authorizedParentIds.add(userId);
+  }
+
+  setChildPinDigest(childProfileId: string, pepperedDigestHex: string): void {
+    this.expectedPinDigests.set(childProfileId, pepperedDigestHex);
   }
 
   async getRecord(scopeKey: string): Promise<PinThrottleRecord | null> {
@@ -161,6 +203,39 @@ export class InMemoryS1Store implements S1PersistenceStore {
 
   async isAuthorizedParent(userId: string): Promise<boolean> {
     return this.authorizedParentIds.has(userId);
+  }
+
+  async verifyChildPinWithThrottle(params: {
+    deviceEnrollmentId: string;
+    childProfileId: string;
+    pepperedDigest: string;
+    nowMs: number;
+  }): Promise<S1PinVerifyOutcome> {
+    const controller = new PinThrottleController(this, { nowMs: () => params.nowMs });
+    const expected = this.expectedPinDigests.get(params.childProfileId) ?? "";
+    const matched = expected.length === params.pepperedDigest.length && expected.length > 0
+      ? timingSafeEqualHex(params.pepperedDigest, expected)
+      : false;
+
+    const decision = await controller.checkAndRecordAttempt({
+      deviceEnrollmentId: params.deviceEnrollmentId,
+      childProfileId: params.childProfileId,
+      pinMatched: matched,
+    });
+    if (!decision.allowed) {
+      return {
+        allowed: false,
+        matched: false,
+        lockedUntilMs: decision.lockedUntilMs,
+        reason: decision.reason,
+      };
+    }
+    return {
+      allowed: true,
+      matched,
+      lockedUntilMs: null,
+      reason: matched ? "OK" : "INVALID_PIN",
+    };
   }
 
   async getDevice(deviceEnrollmentId: string): Promise<S1DeviceRecord | null> {
@@ -194,11 +269,84 @@ export class InMemoryS1Store implements S1PersistenceStore {
     return occ ? { ...occ, finalReview: occ.finalReview ? { ...occ.finalReview } : null } : null;
   }
 
-  async saveOccurrence(record: S1OccurrenceRecord): Promise<void> {
-    this.occurrences.set(record.occurrenceId, {
-      ...record,
-      finalReview: record.finalReview ? { ...record.finalReview } : null,
-    });
+  async saveOccurrenceIfAbsent(record: S1OccurrenceRecord): Promise<void> {
+    if (!this.occurrences.has(record.occurrenceId)) {
+      this.occurrences.set(record.occurrenceId, {
+        ...record,
+        finalReview: record.finalReview ? { ...record.finalReview } : null,
+      });
+    }
+  }
+
+  async markOccurrenceRetentionCompleted(occurrenceId: string): Promise<void> {
+    const occ = this.occurrences.get(occurrenceId);
+    if (occ) {
+      this.occurrences.set(occurrenceId, { ...occ, retentionCompleted: true });
+    }
+  }
+
+  async compareAndSwapOccurrence(input: S1OccurrenceTransitionInput): Promise<S1OccurrenceTransitionResult> {
+    const occ = this.occurrences.get(input.occurrenceId);
+    if (!occ) {
+      return {
+        applied: false,
+        conflictCode: "OCCURRENCE_NOT_FOUND",
+        currentVersion: 0,
+        handlingState: null,
+        finalReview: null,
+        photoDueAtMs: null,
+      };
+    }
+    if (occ.handlingState === "FINAL") {
+      return {
+        applied: false,
+        conflictCode: "ALREADY_FINALIZED",
+        currentVersion: occ.occurrenceVersion,
+        handlingState: occ.handlingState,
+        finalReview: occ.finalReview ? { ...occ.finalReview } : null,
+        photoDueAtMs: occ.photoDueAtMs,
+      };
+    }
+    if (input.expectedVersion !== null && occ.occurrenceVersion !== input.expectedVersion) {
+      return {
+        applied: false,
+        conflictCode: "VERSION_CONFLICT",
+        currentVersion: occ.occurrenceVersion,
+        handlingState: occ.handlingState,
+        finalReview: occ.finalReview ? { ...occ.finalReview } : null,
+        photoDueAtMs: occ.photoDueAtMs,
+      };
+    }
+
+    const updated: S1OccurrenceRecord = {
+      ...occ,
+      handlingState: input.nextState,
+      occurrenceVersion: occ.occurrenceVersion + 1,
+      serverStartedAtMs: input.serverStartedAtMs ?? occ.serverStartedAtMs,
+      durationSec: input.durationSec ?? occ.durationSec,
+      deadlineAtMs: input.deadlineAtMs ?? occ.deadlineAtMs,
+      submittedAtMs: input.submittedAtMs ?? occ.submittedAtMs,
+      finalReview: input.finalReview ?? occ.finalReview,
+      photoDueAtMs: input.photoDueAtMs ?? occ.photoDueAtMs,
+    };
+    this.occurrences.set(occ.occurrenceId, updated);
+
+    if (input.nextState === "FINAL" && updated.photoDueAtMs !== null) {
+      for (const [id, obj] of this.objects.entries()) {
+        if (obj.occurrenceId === occ.occurrenceId && obj.status === "COMMITTED") {
+          this.objects.set(id, { ...obj, photoDueAtMs: updated.photoDueAtMs });
+        }
+      }
+    }
+
+    return {
+      applied: true,
+      conflictCode: "OK",
+      currentVersion: updated.occurrenceVersion,
+      handlingState: updated.handlingState,
+      finalReview: updated.finalReview ? { ...updated.finalReview } : null,
+      photoDueAtMs: updated.photoDueAtMs,
+    };
   }
 
   async listOccurrencesPendingRetention(): Promise<S1OccurrenceRecord[]> {
@@ -220,6 +368,19 @@ export class InMemoryS1Store implements S1PersistenceStore {
     this.objects.set(record.objectId, { ...record });
   }
 
+  async commitEvidenceObjectAtomic(objectId: string, occurrenceId: string, nowMs: number): Promise<boolean> {
+    const occ = this.occurrences.get(occurrenceId);
+    if (!occ || occ.handlingState === "FINAL") {
+      return false;
+    }
+    const obj = this.objects.get(objectId);
+    if (!obj || obj.occurrenceId !== occurrenceId || obj.status !== "OPEN" || nowMs >= obj.expiresAtMs) {
+      return false;
+    }
+    this.objects.set(objectId, { ...obj, status: "COMMITTED" });
+    return true;
+  }
+
   async listEvidenceForOccurrence(occurrenceId: string): Promise<S1EvidenceObjectRecord[]> {
     const out: S1EvidenceObjectRecord[] = [];
     for (const obj of this.objects.values()) {
@@ -238,14 +399,6 @@ export class InMemoryS1Store implements S1PersistenceStore {
       }
     }
     return out;
-  }
-
-  async setPhotoDueAtForOccurrence(occurrenceId: string, dueAtMs: number): Promise<void> {
-    for (const [id, obj] of this.objects.entries()) {
-      if (obj.occurrenceId === occurrenceId && obj.status === "COMMITTED") {
-        this.objects.set(id, { ...obj, photoDueAtMs: dueAtMs });
-      }
-    }
   }
 
   async markObjectPurged(objectId: string, purgedAtMs: number): Promise<void> {
@@ -285,8 +438,8 @@ export class InMemoryS1Store implements S1PersistenceStore {
 }
 
 /**
- * Durable cross-isolate Postgres persistence store via PostgREST + service_role (P1-F07, SEC-P2-B07).
- * Allows Cloudflare fetch() isolates and scheduled() Cron isolates to share exact authoritative state.
+ * Durable cross-isolate Postgres persistence store via PostgREST + atomic SECURITY DEFINER RPCs.
+ * Enforces CAS occurrence locking, pgcrypto salted PIN verification, and cross-isolate Cron retention.
  */
 export class PostgresS1Store implements S1PersistenceStore {
   constructor(private readonly supabase: SupabaseGatewayClient) {}
@@ -343,6 +496,32 @@ export class PostgresS1Store implements S1PersistenceStore {
     return Boolean(res.data && res.data.length > 0);
   }
 
+  async verifyChildPinWithThrottle(params: {
+    deviceEnrollmentId: string;
+    childProfileId: string;
+    pepperedDigest: string;
+    nowMs: number;
+  }): Promise<S1PinVerifyOutcome> {
+    const res = await this.supabase.callRpc<
+      Array<{ allowed: boolean; matched: boolean; locked_until_ms: number | null; reason: string }>
+    >("s1_verify_child_pin_with_throttle", {
+      p_device_id: params.deviceEnrollmentId,
+      p_child_id: params.childProfileId,
+      p_peppered_digest: params.pepperedDigest,
+      p_now_ms: params.nowMs,
+    });
+    const row = res.data?.[0];
+    if (!res.ok || !row) {
+      throw new Error("PIN verification RPC failed");
+    }
+    return {
+      allowed: row.allowed,
+      matched: row.matched,
+      lockedUntilMs: row.locked_until_ms === null ? null : Number(row.locked_until_ms),
+      reason: row.reason,
+    };
+  }
+
   async getDevice(deviceEnrollmentId: string): Promise<S1DeviceRecord | null> {
     const res = await this.supabase.restSelect<{
       device_enrollment_id: string;
@@ -385,7 +564,7 @@ export class PostgresS1Store implements S1PersistenceStore {
     const res = await this.supabase.restSelect<{
       token_hash_hex: string;
       session_id: string;
-      csrf_token: string;
+      csrf_token_sha256: string;
       household_id: string;
       device_enrollment_id: string;
       role: SessionRole;
@@ -405,7 +584,7 @@ export class PostgresS1Store implements S1PersistenceStore {
     return {
       tokenHashHex: row.token_hash_hex,
       sessionId: row.session_id,
-      csrfToken: row.csrf_token,
+      csrfToken: row.csrf_token_sha256,
       householdId: row.household_id,
       deviceEnrollmentId: row.device_enrollment_id,
       role: row.role,
@@ -423,7 +602,7 @@ export class PostgresS1Store implements S1PersistenceStore {
       {
         token_hash_hex: record.tokenHashHex,
         session_id: record.sessionId,
-        csrf_token: record.csrfToken,
+        csrf_token_sha256: record.csrfToken,
         household_id: record.householdId,
         device_enrollment_id: record.deviceEnrollmentId,
         role: record.role,
@@ -461,6 +640,7 @@ export class PostgresS1Store implements S1PersistenceStore {
     server_started_at_ms: number | null;
     duration_sec: number | null;
     deadline_at_ms: number | null;
+    submitted_at_ms: number | null;
     final_review: S1FinalReviewJson | null;
     photo_due_at_ms: number | null;
     retention_completed: boolean;
@@ -475,6 +655,7 @@ export class PostgresS1Store implements S1PersistenceStore {
       serverStartedAtMs: row.server_started_at_ms === null ? null : Number(row.server_started_at_ms),
       durationSec: row.duration_sec,
       deadlineAtMs: row.deadline_at_ms === null ? null : Number(row.deadline_at_ms),
+      submittedAtMs: row.submitted_at_ms === null ? null : Number(row.submitted_at_ms),
       finalReview: row.final_review,
       photoDueAtMs: row.photo_due_at_ms === null ? null : Number(row.photo_due_at_ms),
       retentionCompleted: row.retention_completed,
@@ -493,7 +674,11 @@ export class PostgresS1Store implements S1PersistenceStore {
     return row ? this.mapOccurrenceRow(row) : null;
   }
 
-  async saveOccurrence(record: S1OccurrenceRecord): Promise<void> {
+  async saveOccurrenceIfAbsent(record: S1OccurrenceRecord): Promise<void> {
+    const existing = await this.getOccurrence(record.occurrenceId);
+    if (existing) {
+      return;
+    }
     const res = await this.supabase.restUpsert(
       "s1_occurrences",
       {
@@ -506,6 +691,7 @@ export class PostgresS1Store implements S1PersistenceStore {
         server_started_at_ms: record.serverStartedAtMs,
         duration_sec: record.durationSec,
         deadline_at_ms: record.deadlineAtMs,
+        submitted_at_ms: record.submittedAtMs,
         final_review: record.finalReview,
         photo_due_at_ms: record.photoDueAtMs,
         retention_completed: record.retentionCompleted,
@@ -513,8 +699,54 @@ export class PostgresS1Store implements S1PersistenceStore {
       "occurrence_id",
     );
     if (!res.ok) {
-      throw new Error("Failed to persist occurrence");
+      throw new Error("Failed to seed occurrence");
     }
+  }
+
+  async markOccurrenceRetentionCompleted(occurrenceId: string): Promise<void> {
+    const res = await this.supabase.restPatch(
+      "s1_occurrences",
+      `occurrence_id=eq.${encodeURIComponent(occurrenceId)}&handling_state=eq.FINAL`,
+      { retention_completed: true },
+    );
+    if (!res.ok) {
+      throw new Error("Failed to mark retention completed");
+    }
+  }
+
+  async compareAndSwapOccurrence(input: S1OccurrenceTransitionInput): Promise<S1OccurrenceTransitionResult> {
+    const res = await this.supabase.callRpc<
+      Array<{
+        applied: boolean;
+        conflict_code: S1OccurrenceTransitionResult["conflictCode"];
+        current_version: number;
+        handling_state: S1OccurrenceRecord["handlingState"] | null;
+        final_review: S1FinalReviewJson | null;
+        photo_due_at_ms: number | null;
+      }>
+    >("s1_transition_occurrence", {
+      p_occurrence_id: input.occurrenceId,
+      p_expected_version: input.expectedVersion,
+      p_next_state: input.nextState,
+      p_server_started_at_ms: input.serverStartedAtMs ?? null,
+      p_duration_sec: input.durationSec ?? null,
+      p_deadline_at_ms: input.deadlineAtMs ?? null,
+      p_submitted_at_ms: input.submittedAtMs ?? null,
+      p_final_review: input.finalReview ?? null,
+      p_photo_due_at_ms: input.photoDueAtMs ?? null,
+    });
+    const row = res.data?.[0];
+    if (!res.ok || !row) {
+      throw new Error("Occurrence transition RPC failed");
+    }
+    return {
+      applied: row.applied,
+      conflictCode: row.conflict_code,
+      currentVersion: row.current_version,
+      handlingState: row.handling_state,
+      finalReview: row.final_review,
+      photoDueAtMs: row.photo_due_at_ms === null ? null : Number(row.photo_due_at_ms),
+    };
   }
 
   async listOccurrencesPendingRetention(): Promise<S1OccurrenceRecord[]> {
@@ -600,6 +832,18 @@ export class PostgresS1Store implements S1PersistenceStore {
     }
   }
 
+  async commitEvidenceObjectAtomic(objectId: string, occurrenceId: string, nowMs: number): Promise<boolean> {
+    const res = await this.supabase.callRpc<boolean>("s1_commit_evidence_object", {
+      p_object_id: objectId,
+      p_occurrence_id: occurrenceId,
+      p_now_ms: nowMs,
+    });
+    if (!res.ok || typeof res.data !== "boolean") {
+      throw new Error("Evidence commit RPC failed");
+    }
+    return res.data;
+  }
+
   async listEvidenceForOccurrence(occurrenceId: string): Promise<S1EvidenceObjectRecord[]> {
     const res = await this.supabase.restSelect<Parameters<PostgresS1Store["mapEvidenceRow"]>[0]>(
       "s1_evidence_objects",
@@ -620,17 +864,6 @@ export class PostgresS1Store implements S1PersistenceStore {
       throw new Error("Failed to list expired open intents");
     }
     return res.data.map((row) => this.mapEvidenceRow(row));
-  }
-
-  async setPhotoDueAtForOccurrence(occurrenceId: string, dueAtMs: number): Promise<void> {
-    const res = await this.supabase.restPatch(
-      "s1_evidence_objects",
-      `occurrence_id=eq.${encodeURIComponent(occurrenceId)}&status=eq.COMMITTED`,
-      { photo_due_at_ms: dueAtMs },
-    );
-    if (!res.ok) {
-      throw new Error("Failed to set photo_due_at_ms");
-    }
   }
 
   async markObjectPurged(objectId: string, purgedAtMs: number): Promise<void> {
@@ -716,7 +949,6 @@ export interface S1HarnessDeps {
   store: S1PersistenceStore;
   supabase: SupabaseGatewayClient | null;
   pinPepper: string;
-  expectedChildPin: string;
   parentVerifier?: (email: string, password: string) => Promise<{ ok: boolean; userId?: string }>;
   logger?: AuditLogger;
 }
@@ -810,14 +1042,12 @@ export function createS1DepsFromEnv(params: {
     ? new PostgresS1Store(supabase)
     : (params.inMemoryStore ?? new InMemoryS1Store());
 
-  const pinPepper = params.env?.CHILD_PIN_PEPPER ?? "";
   return {
     clock,
     appMode,
     store,
     supabase,
-    pinPepper,
-    expectedChildPin: "2468",
+    pinPepper: params.env?.CHILD_PIN_PEPPER ?? "",
     logger: params.logger,
   };
 }
@@ -951,7 +1181,6 @@ export async function runRetentionSweep(deps: S1HarnessDeps): Promise<RetentionS
   const storageErrors: string[] = [];
   let deletedObjectCount = 0;
 
-  // 1. Delete uncommitted +24h orphan Storage objects & mark ORPHAN_EXPIRED (ED-11, SEC-002)
   const expiredOpen = await deps.store.listExpiredOpenIntents(nowMs);
   for (const orphan of expiredOpen) {
     const deleted = await deleteStorageWithErrorCapture(
@@ -968,7 +1197,6 @@ export async function runRetentionSweep(deps: S1HarnessDeps): Promise<RetentionS
     deletedObjectCount += 1;
   }
 
-  // 2. Purge due FINAL occurrence committed photos physically & stamp real nowMs (ED-12, A20, F-04)
   const pendingOccs = await deps.store.listOccurrencesPendingRetention();
   for (const occ of pendingOccs) {
     const dueAtMs = occ.photoDueAtMs ?? occ.finalReview?.photoDueAtMs ?? null;
@@ -994,7 +1222,7 @@ export async function runRetentionSweep(deps: S1HarnessDeps): Promise<RetentionS
       await deps.store.markObjectPurged(obj.objectId, nowMs);
       deletedObjectCount += 1;
     }
-    await deps.store.saveOccurrence({ ...occ, retentionCompleted: true });
+    await deps.store.markOccurrenceRetentionCompleted(occ.occurrenceId);
     purgedOccurrences.push(occ.occurrenceId);
   }
 
@@ -1008,18 +1236,22 @@ export async function runRetentionSweep(deps: S1HarnessDeps): Promise<RetentionS
   };
 }
 
-function validateMutationHeaders(
+async function validateMutationHeaders(
   request: Request,
   expectedOrigin: string,
-  csrfToken: string,
-): Response | null {
-  const check = validateMutationOriginAndCsrf({
-    request,
-    expectedOrigin,
-    sessionCsrfToken: csrfToken,
-  });
-  if (!check.ok) {
-    return noStoreJson({ ok: false, error: check.reason ?? "FORBIDDEN" }, 403);
+  storedCsrfHashHex: string,
+): Promise<Response | null> {
+  const origin = request.headers.get("Origin");
+  if (!origin || origin !== expectedOrigin) {
+    return noStoreJson({ ok: false, error: "ORIGIN_MISMATCH" }, 403);
+  }
+  const csrfHeader = request.headers.get("X-CSRF-Token");
+  if (!csrfHeader) {
+    return noStoreJson({ ok: false, error: "CSRF_TOKEN_INVALID" }, 403);
+  }
+  const headerHashHex = await sha256Hex(csrfHeader);
+  if (!timingSafeEqualHex(headerHashHex, storedCsrfHashHex)) {
+    return noStoreJson({ ok: false, error: "CSRF_TOKEN_INVALID" }, 403);
   }
   return null;
 }
@@ -1037,8 +1269,6 @@ async function parseJsonBody(request: Request): Promise<Record<string, unknown> 
 }
 
 export function createS1RouteHandler(deps: S1HarnessDeps) {
-  const throttleController = new PinThrottleController(deps.store, deps.clock);
-
   return async function handleS1Request(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -1122,12 +1352,12 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
 
       const nowMs = deps.clock.nowMs();
       const token = generateHex(32);
-      const csrfToken = generateHex(24);
-      const tokenHashHex = await sha256Hex(token);
+      const rawCsrfToken = generateHex(24);
+      const csrfTokenSha256 = await sha256Hex(rawCsrfToken);
       const session: SessionRecord = {
         sessionId: generateHex(16),
-        tokenHashHex,
-        csrfToken,
+        tokenHashHex: await sha256Hex(token),
+        csrfToken: csrfTokenSha256,
         householdId: SYNTHETIC_HOUSEHOLD.householdId,
         deviceEnrollmentId,
         role: "parent",
@@ -1146,7 +1376,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
           householdId: session.householdId,
           deviceEnrollmentId: session.deviceEnrollmentId,
           sessionVersion: session.sessionVersion,
-          csrfToken: session.csrfToken,
+          csrfToken: rawCsrfToken,
         },
         200,
         {
@@ -1168,7 +1398,6 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
           childProfileId: auth.session.childProfileId,
           deviceEnrollmentId: auth.session.deviceEnrollmentId,
           sessionVersion: auth.session.sessionVersion,
-          csrfToken: auth.session.csrfToken,
         },
         200,
       );
@@ -1182,7 +1411,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (auth.session.role !== "parent") {
         return noStoreJson({ ok: false, error: "PARENT_ROLE_REQUIRED" }, 403);
       }
-      const csrfFail = validateMutationHeaders(request, url.origin, auth.session.csrfToken);
+      const csrfFail = await validateMutationHeaders(request, url.origin, auth.session.csrfToken);
       if (csrfFail) {
         return csrfFail;
       }
@@ -1206,36 +1435,39 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       }
 
       let submittedDigest: string;
-      let expectedDigest: string;
       try {
         submittedDigest = await computePepperedPinDigest(pin, deps.pinPepper);
-        expectedDigest = await computePepperedPinDigest(deps.expectedChildPin, deps.pinPepper);
       } catch {
         return noStoreJson({ ok: false, error: "INVALID_PIN_FORMAT" }, 400);
       }
 
-      const pinMatched = timingSafeEqualHex(submittedDigest, expectedDigest);
-      const decision = await throttleController.checkAndRecordAttempt({
-        deviceEnrollmentId: auth.session.deviceEnrollmentId,
-        childProfileId,
-        pinMatched,
-      });
+      const nowMs = deps.clock.nowMs();
+      let pinOutcome: S1PinVerifyOutcome;
+      try {
+        pinOutcome = await deps.store.verifyChildPinWithThrottle({
+          deviceEnrollmentId: auth.session.deviceEnrollmentId,
+          childProfileId,
+          pepperedDigest: submittedDigest,
+          nowMs,
+        });
+      } catch {
+        return noStoreJson({ ok: false, error: "THROTTLE_STORE_UNAVAILABLE" }, 503);
+      }
 
-      if (!decision.allowed) {
+      if (!pinOutcome.allowed) {
         return noStoreJson(
           {
             ok: false,
-            error: decision.reason,
-            lockedUntilMs: decision.lockedUntilMs,
+            error: pinOutcome.reason,
+            lockedUntilMs: pinOutcome.lockedUntilMs,
           },
           429,
         );
       }
-      if (!pinMatched) {
+      if (!pinOutcome.matched) {
         return noStoreJson({ ok: false, error: "INVALID_PIN" }, 401);
       }
 
-      const nowMs = deps.clock.nowMs();
       const device = await deps.store.getDevice(auth.session.deviceEnrollmentId);
       if (!device || device.revokedAtMs !== null) {
         return noStoreJson({ ok: false, error: "DEVICE_REVOKED" }, 403);
@@ -1246,11 +1478,11 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       await deps.store.revokeActiveParentSessions(device.deviceEnrollmentId, nowMs);
 
       const childToken = generateHex(32);
-      const childCsrf = generateHex(24);
+      const rawChildCsrf = generateHex(24);
       const childSession: SessionRecord = {
         sessionId: generateHex(16),
         tokenHashHex: await sha256Hex(childToken),
-        csrfToken: childCsrf,
+        csrfToken: await sha256Hex(rawChildCsrf),
         householdId: auth.session.householdId,
         deviceEnrollmentId: device.deviceEnrollmentId,
         role: "child",
@@ -1270,7 +1502,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
           childProfileId: childSession.childProfileId,
           deviceEnrollmentId: childSession.deviceEnrollmentId,
           sessionVersion: nextVersion,
-          csrfToken: childSession.csrfToken,
+          csrfToken: rawChildCsrf,
         },
         200,
         {
@@ -1287,7 +1519,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (auth.session.role !== "parent") {
         return noStoreJson({ ok: false, error: "PARENT_ROLE_REQUIRED" }, 403);
       }
-      const csrfFail = validateMutationHeaders(request, url.origin, auth.session.csrfToken);
+      const csrfFail = await validateMutationHeaders(request, url.origin, auth.session.csrfToken);
       if (csrfFail) {
         return csrfFail;
       }
@@ -1312,7 +1544,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (!auth.ok) {
         return auth.response;
       }
-      const csrfFail = validateMutationHeaders(request, url.origin, auth.session.csrfToken);
+      const csrfFail = await validateMutationHeaders(request, url.origin, auth.session.csrfToken);
       if (csrfFail) {
         return csrfFail;
       }
@@ -1361,7 +1593,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         SYNTHETIC_CHILD_PROFILES[0].childProfileId;
 
       if (!existingOcc) {
-        await deps.store.saveOccurrence({
+        await deps.store.saveOccurrenceIfAbsent({
           occurrenceId: rawOccId,
           householdId: auth.session.householdId,
           childProfileId,
@@ -1371,6 +1603,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
           serverStartedAtMs: null,
           durationSec: null,
           deadlineAtMs: null,
+          submittedAtMs: null,
           finalReview: null,
           photoDueAtMs: null,
           retentionCompleted: false,
@@ -1409,9 +1642,13 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         }
       }
 
-      // Re-check FINAL state after awaited upload to close commit-vs-finalize races (P1-F06, SEC-P2-B02)
-      const latestOcc = await deps.store.getOccurrence(rawOccId);
-      if (latestOcc?.handlingState === "FINAL") {
+      // Atomic commit locking s1_occurrences FOR UPDATE so post-FINAL uploads cannot stick (P1-COR-03)
+      const committed = await deps.store.commitEvidenceObjectAtomic(
+        objectId,
+        rawOccId,
+        deps.clock.nowMs(),
+      );
+      if (!committed) {
         let deleted = false;
         if (deps.supabase) {
           try {
@@ -1434,11 +1671,6 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         return noStoreJson({ ok: false, error: "OCCURRENCE_ALREADY_FINAL" }, 409);
       }
 
-      await deps.store.saveEvidenceObject({
-        ...openIntent,
-        status: "COMMITTED",
-      });
-
       return noStoreJson(
         {
           ok: true,
@@ -1459,7 +1691,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (!auth.ok) {
         return auth.response;
       }
-      const csrfFail = validateMutationHeaders(request, url.origin, auth.session.csrfToken);
+      const csrfFail = await validateMutationHeaders(request, url.origin, auth.session.csrfToken);
       if (csrfFail) {
         return csrfFail;
       }
@@ -1475,29 +1707,53 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       const beforeObjectIds = Array.isArray(body.beforeObjectIds)
         ? body.beforeObjectIds.filter((item): item is string => typeof item === "string")
         : [];
+      if (new Set(beforeObjectIds).size !== beforeObjectIds.length) {
+        return noStoreJson({ ok: false, error: "DUPLICATE_EVIDENCE_ID" }, 400);
+      }
+
       const rawDurationSec = typeof body.durationSec === "number" ? body.durationSec : 120;
       if (!Number.isInteger(rawDurationSec) || rawDurationSec < 10 || rawDurationSec > 7200) {
         return noStoreJson({ ok: false, error: "INVALID_DURATION" }, 400);
       }
 
-      const existingOcc = await deps.store.getOccurrence(occurrenceId);
-      if (existingOcc) {
-        if (existingOcc.householdId !== auth.session.householdId) {
-          return noStoreJson({ ok: false, error: "FORBIDDEN" }, 403);
-        }
-        if (auth.session.role === "child" && existingOcc.childProfileId !== auth.session.childProfileId) {
-          return noStoreJson({ ok: false, error: "FORBIDDEN" }, 403);
-        }
-        if (existingOcc.handlingState === "FINAL") {
-          return noStoreJson({ ok: false, error: "OCCURRENCE_ALREADY_FINAL" }, 409);
-        }
-        if (existingOcc.serverStartedAtMs !== null) {
-          return noStoreJson({ ok: false, error: "TASK_ALREADY_STARTED" }, 409);
-        }
+      const childProfileId =
+        auth.session.childProfileId ?? SYNTHETIC_CHILD_PROFILES[0].childProfileId;
+      let existingOcc = await deps.store.getOccurrence(occurrenceId);
+      if (!existingOcc) {
+        await deps.store.saveOccurrenceIfAbsent({
+          occurrenceId,
+          householdId: auth.session.householdId,
+          childProfileId,
+          requireImages: resolveServerRequireImages(occurrenceId),
+          handlingState: "WAITING_EXECUTION",
+          occurrenceVersion: 1,
+          serverStartedAtMs: null,
+          durationSec: null,
+          deadlineAtMs: null,
+          submittedAtMs: null,
+          finalReview: null,
+          photoDueAtMs: null,
+          retentionCompleted: false,
+        });
+        existingOcc = await deps.store.getOccurrence(occurrenceId);
+      }
+      if (!existingOcc) {
+        return noStoreJson({ ok: false, error: "OCCURRENCE_NOT_FOUND" }, 404);
+      }
+      if (existingOcc.householdId !== auth.session.householdId) {
+        return noStoreJson({ ok: false, error: "FORBIDDEN" }, 403);
+      }
+      if (auth.session.role === "child" && existingOcc.childProfileId !== auth.session.childProfileId) {
+        return noStoreJson({ ok: false, error: "FORBIDDEN" }, 403);
+      }
+      if (existingOcc.handlingState === "FINAL") {
+        return noStoreJson({ ok: false, error: "OCCURRENCE_ALREADY_FINAL" }, 409);
+      }
+      if (existingOcc.serverStartedAtMs !== null) {
+        return noStoreJson({ ok: false, error: "TASK_ALREADY_STARTED" }, 409);
       }
 
-      // Server owns image requirement; client requireImages flag is ignored (P1-F02, SEC-P2-B08)
-      const requireImages = existingOcc?.requireImages ?? resolveServerRequireImages(occurrenceId);
+      const requireImages = existingOcc.requireImages;
       if (requireImages && (beforeObjectIds.length < 1 || beforeObjectIds.length > 5)) {
         return noStoreJson({ ok: false, error: "EVIDENCE_COUNT_OUT_OF_RANGE" }, 400);
       }
@@ -1517,30 +1773,26 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
 
       const nowMs = deps.clock.nowMs();
       const deadlineAtMs = nowMs + rawDurationSec * 1_000;
-      const childProfileId =
-        existingOcc?.childProfileId ??
-        auth.session.childProfileId ??
-        SYNTHETIC_CHILD_PROFILES[0].childProfileId;
-
-      await deps.store.saveOccurrence({
+      const cas = await deps.store.compareAndSwapOccurrence({
         occurrenceId,
-        householdId: auth.session.householdId,
-        childProfileId,
-        requireImages,
-        handlingState: "WAITING_REFLECTION",
-        occurrenceVersion: existingOcc ? existingOcc.occurrenceVersion + 1 : 1,
+        expectedVersion: existingOcc.occurrenceVersion,
+        nextState: "WAITING_REFLECTION",
         serverStartedAtMs: nowMs,
         durationSec: rawDurationSec,
         deadlineAtMs,
-        finalReview: null,
-        photoDueAtMs: null,
-        retentionCompleted: false,
       });
+      if (!cas.applied) {
+        return noStoreJson(
+          { ok: false, error: cas.conflictCode === "ALREADY_FINALIZED" ? "OCCURRENCE_ALREADY_FINAL" : "TASK_ALREADY_STARTED" },
+          409,
+        );
+      }
 
       return noStoreJson(
         {
           ok: true,
           occurrenceId,
+          occurrenceVersion: cas.currentVersion,
           serverStartedAtMs: nowMs,
           durationSec: rawDurationSec,
           deadlineAtMs,
@@ -1555,7 +1807,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (!auth.ok) {
         return auth.response;
       }
-      const csrfFail = validateMutationHeaders(request, url.origin, auth.session.csrfToken);
+      const csrfFail = await validateMutationHeaders(request, url.origin, auth.session.csrfToken);
       if (csrfFail) {
         return csrfFail;
       }
@@ -1571,6 +1823,9 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       const afterObjectIds = Array.isArray(body.afterObjectIds)
         ? body.afterObjectIds.filter((item): item is string => typeof item === "string")
         : [];
+      if (new Set(afterObjectIds).size !== afterObjectIds.length) {
+        return noStoreJson({ ok: false, error: "DUPLICATE_EVIDENCE_ID" }, 400);
+      }
 
       const occ = await deps.store.getOccurrence(occurrenceId);
       if (!occ) {
@@ -1602,16 +1857,24 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         }
       }
 
-      await deps.store.saveOccurrence({
-        ...occ,
-        handlingState: "PARENT_PENDING",
-        occurrenceVersion: occ.occurrenceVersion + 1,
+      const submittedAtMs = deps.clock.nowMs();
+      const cas = await deps.store.compareAndSwapOccurrence({
+        occurrenceId,
+        expectedVersion: occ.occurrenceVersion,
+        nextState: "PARENT_PENDING",
+        submittedAtMs,
       });
+      if (!cas.applied) {
+        return noStoreJson({ ok: false, error: cas.conflictCode }, 409);
+      }
+
       return noStoreJson(
         {
           ok: true,
           occurrenceId,
+          occurrenceVersion: cas.currentVersion,
           handlingState: "PARENT_PENDING",
+          submittedAtMs,
           afterCount: afterObjectIds.length,
         },
         200,
@@ -1626,7 +1889,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (auth.session.role !== "parent") {
         return noStoreJson({ ok: false, error: "PARENT_ROLE_REQUIRED" }, 403);
       }
-      const csrfFail = validateMutationHeaders(request, url.origin, auth.session.csrfToken);
+      const csrfFail = await validateMutationHeaders(request, url.origin, auth.session.csrfToken);
       if (csrfFail) {
         return csrfFail;
       }
@@ -1667,6 +1930,16 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         }
       }
 
+      const requestedExpectedVersion = body.expectedVersion;
+      if (
+        requestedExpectedVersion !== undefined &&
+        (typeof requestedExpectedVersion !== "number" ||
+          !Number.isInteger(requestedExpectedVersion) ||
+          requestedExpectedVersion < 1)
+      ) {
+        return noStoreJson({ ok: false, error: "INVALID_EXPECTED_VERSION" }, 400);
+      }
+
       const occ = await deps.store.getOccurrence(occurrenceId);
       if (!occ) {
         return noStoreJson({ ok: false, error: "OCCURRENCE_NOT_FOUND" }, 404);
@@ -1677,7 +1950,12 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
 
       const actorScope = auth.session.parentUserId ?? "parent-dev-01";
       const payloadSha256 = await sha256Hex(
-        JSON.stringify({ occurrenceId, outcome, participation }),
+        JSON.stringify({
+          occurrenceId,
+          outcome,
+          participation,
+          retentionOverrideSec: retentionOverrideSec ?? null,
+        }),
       );
       const existingIdem = await deps.store.getIdempotency(
         actorScope,
@@ -1728,9 +2006,14 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (occ.handlingState === "WAITING_REFLECTION" && outcome !== "REJECTED") {
         return noStoreJson({ ok: false, error: "INVALID_HANDLING_STATE" }, 409);
       }
+      if (requestedExpectedVersion !== undefined && requestedExpectedVersion !== occ.occurrenceVersion) {
+        return noStoreJson({ ok: false, error: "VERSION_CONFLICT" }, 409);
+      }
 
       const nowMs = deps.clock.nowMs();
-      const isRawLate = occ.deadlineAtMs !== null && nowMs >= occ.deadlineAtMs;
+      // ED-02 strict < deadline check evaluated at child completion/submission time (P1-COR-01)
+      const effectiveCompletionMs = occ.submittedAtMs ?? nowMs;
+      const isRawLate = occ.deadlineAtMs !== null && effectiveCompletionMs >= occ.deadlineAtMs;
       const calc = calculateAward({
         standardPointsMicro: S1_STANDARD_POINTS_MICRO,
         outcome,
@@ -1758,20 +2041,47 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
         photoDueAtMs,
       };
 
-      await deps.store.saveOccurrence({
-        ...occ,
-        handlingState: "FINAL",
-        occurrenceVersion: occ.occurrenceVersion + 1,
+      const cas = await deps.store.compareAndSwapOccurrence({
+        occurrenceId,
+        expectedVersion: requestedExpectedVersion ?? occ.occurrenceVersion,
+        nextState: "FINAL",
         finalReview,
         photoDueAtMs,
       });
-      await deps.store.setPhotoDueAtForOccurrence(occurrenceId, photoDueAtMs);
+
+      if (!cas.applied) {
+        if (cas.conflictCode === "ALREADY_FINALIZED" && cas.finalReview) {
+          const canonicalPayload = {
+            ok: true,
+            code: "ALREADY_FINALIZED",
+            replayed: false,
+            occurrenceId,
+            outcome: cas.finalReview.outcome,
+            participation: cas.finalReview.participation,
+            awardFormatted: cas.finalReview.awardFormatted,
+            finalDecisionAtMs: cas.finalReview.finalDecisionAtMs,
+            photoDueAtMs: cas.photoDueAtMs ?? cas.finalReview.photoDueAtMs,
+          };
+          await deps.store.saveIdempotency({
+            actorScope,
+            commandKind: "S1_FINALIZE",
+            idempotencyKey,
+            payloadSha256,
+            expectedVersion: cas.currentVersion,
+            responseStatus: 200,
+            responsePayload: canonicalPayload,
+          });
+          return noStoreJson(canonicalPayload, 200);
+        }
+        return noStoreJson({ ok: false, error: cas.conflictCode }, 409);
+      }
 
       const responsePayload = {
         ok: true,
         code: "FINALIZED",
         replayed: false,
         occurrenceId,
+        occurrenceVersion: cas.currentVersion,
         outcome,
         participation,
         awardFormatted: calc.awardFormatted,
@@ -1799,7 +2109,7 @@ export function createS1RouteHandler(deps: S1HarnessDeps) {
       if (auth.session.role !== "parent") {
         return noStoreJson({ ok: false, error: "PARENT_ROLE_REQUIRED" }, 403);
       }
-      const csrfFail = validateMutationHeaders(request, url.origin, auth.session.csrfToken);
+      const csrfFail = await validateMutationHeaders(request, url.origin, auth.session.csrfToken);
       if (csrfFail) {
         return csrfFail;
       }

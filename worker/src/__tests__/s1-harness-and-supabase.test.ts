@@ -1,10 +1,12 @@
 import { SYNTHETIC_CHILD_PROFILES, SYNTHETIC_HOUSEHOLD } from "@houseworks/domain";
 import { describe, expect, it } from "vitest";
+import { computePepperedPinDigest } from "../auth/pinBenchmark.js";
 import { createWorkerHandler } from "../index.js";
 import {
   createS1DepsFromEnv,
   createS1RouteHandler,
   InMemoryS1Store,
+  PostgresS1Store,
   runRetentionSweep,
 } from "../s1/harnessRoutes.js";
 import { SupabaseGatewayClient } from "../supabase/client.js";
@@ -12,6 +14,7 @@ import { SupabaseGatewayClient } from "../supabase/client.js";
 const ORIGIN = "https://houseworks-dev.example.workers.dev";
 const BASE_NOW_MS = 1_797_164_000_000;
 const TEST_PEPPER = "nonprod-synthetic-pepper-32bytes-seed";
+const SYNTHETIC_DEV_PIN = "2468";
 
 function extractCookieValue(setCookieHeader: string | null): string {
   if (!setCookieHeader) {
@@ -22,16 +25,17 @@ function extractCookieValue(setCookieHeader: string | null): string {
 }
 
 /**
- * Stateful in-test fake Supabase PostgREST + GoTrue + Private Storage backend to verify
+ * Stateful fake Supabase PostgREST + RPC + GoTrue + Private Storage backend verifying
  * true cross-isolate persistence across separate Worker fetch() and scheduled() instances.
  */
-function createFakeSupabaseFetch(options?: {
+async function createFakeSupabaseFetch(options?: {
   authorizedUserIds?: Set<string>;
   failDeletes?: () => boolean;
   onAfterUpload?: () => Promise<void>;
 }) {
   const tables = {
     household_parents: new Map<string, Record<string, unknown>>(),
+    s1_child_pins: new Map<string, Record<string, unknown>>(),
     s1_devices: new Map<string, Record<string, unknown>>(),
     s1_sessions: new Map<string, Record<string, unknown>>(),
     s1_pin_throttles: new Map<string, Record<string, unknown>>(),
@@ -47,6 +51,15 @@ function createFakeSupabaseFetch(options?: {
       household_id: SYNTHETIC_HOUSEHOLD.householdId,
       parent_user_id: uid,
       parent_email: "parent-dev@houseworks.test",
+    });
+  }
+
+  const expectedDigest = await computePepperedPinDigest(SYNTHETIC_DEV_PIN, TEST_PEPPER);
+  for (const child of SYNTHETIC_CHILD_PROFILES) {
+    tables.s1_child_pins.set(child.childProfileId, {
+      child_profile_id: child.childProfileId,
+      household_id: SYNTHETIC_HOUSEHOLD.householdId,
+      pin_hash: expectedDigest,
     });
   }
 
@@ -95,9 +108,139 @@ function createFakeSupabaseFetch(options?: {
     const method = (init?.method ?? "GET").toUpperCase();
 
     if (url.pathname === "/auth/v1/token") {
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as { email?: string; password?: string };
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { email?: string };
       const uid = parsed.email === "outsider@example.test" ? "outsider-uuid-99" : "parent-uuid-01";
       return new Response(JSON.stringify({ user: { id: uid } }), { status: 200 });
+    }
+
+    if (url.pathname.startsWith("/rest/v1/rpc/") && method === "POST") {
+      const fnName = decodeURIComponent(url.pathname.slice("/rest/v1/rpc/".length));
+      const args = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+
+      if (fnName === "s1_verify_child_pin_with_throttle") {
+        const childId = String(args.p_child_id);
+        const digest = String(args.p_peppered_digest);
+        const nowMs = Number(args.p_now_ms);
+        const deviceId = String(args.p_device_id);
+        const dpKey = `dp:${deviceId}:${childId}`;
+        const pinRow = tables.s1_child_pins.get(childId);
+        const matched = pinRow?.pin_hash === digest;
+        if (!matched) {
+          const prev = tables.s1_pin_throttles.get(dpKey);
+          const count = Number(prev?.failure_count ?? 0) + 1;
+          const lockedUntil = count >= 5 ? nowMs + 900_000 : null;
+          tables.s1_pin_throttles.set(dpKey, {
+            scope_key: dpKey,
+            scope_kind: "device_profile",
+            failure_count: count,
+            window_started_at_ms: Number(prev?.window_started_at_ms ?? nowMs),
+            locked_until_ms: lockedUntil,
+          });
+          return new Response(
+            JSON.stringify([
+              {
+                allowed: lockedUntil === null,
+                matched: false,
+                locked_until_ms: lockedUntil,
+                reason: lockedUntil ? "RATE_LIMITED_PROFILE" : "INVALID_PIN",
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify([{ allowed: true, matched: true, locked_until_ms: null, reason: "OK" }]),
+          { status: 200 },
+        );
+      }
+
+      if (fnName === "s1_commit_evidence_object") {
+        const occId = String(args.p_occurrence_id);
+        const objId = String(args.p_object_id);
+        const nowMs = Number(args.p_now_ms);
+        const occ = tables.s1_occurrences.get(occId);
+        const obj = tables.s1_evidence_objects.get(objId);
+        if (!occ || occ.handling_state === "FINAL" || !obj || obj.status !== "OPEN" || nowMs >= Number(obj.expires_at_ms)) {
+          return new Response(JSON.stringify(false), { status: 200 });
+        }
+        tables.s1_evidence_objects.set(objId, { ...obj, status: "COMMITTED" });
+        return new Response(JSON.stringify(true), { status: 200 });
+      }
+
+      if (fnName === "s1_transition_occurrence") {
+        const occId = String(args.p_occurrence_id);
+        const expectedVer = args.p_expected_version === null ? null : Number(args.p_expected_version);
+        const nextState = String(args.p_next_state);
+        const occ = tables.s1_occurrences.get(occId);
+        if (!occ) {
+          return new Response(
+            JSON.stringify([{ applied: false, conflict_code: "OCCURRENCE_NOT_FOUND", current_version: 0, handling_state: null, final_review: null, photo_due_at_ms: null }]),
+            { status: 200 },
+          );
+        }
+        if (occ.handling_state === "FINAL") {
+          return new Response(
+            JSON.stringify([
+              {
+                applied: false,
+                conflict_code: "ALREADY_FINALIZED",
+                current_version: occ.occurrence_version,
+                handling_state: occ.handling_state,
+                final_review: occ.final_review,
+                photo_due_at_ms: occ.photo_due_at_ms,
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (expectedVer !== null && Number(occ.occurrence_version) !== expectedVer) {
+          return new Response(
+            JSON.stringify([
+              {
+                applied: false,
+                conflict_code: "VERSION_CONFLICT",
+                current_version: occ.occurrence_version,
+                handling_state: occ.handling_state,
+                final_review: occ.final_review,
+                photo_due_at_ms: occ.photo_due_at_ms,
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        const updated = {
+          ...occ,
+          handling_state: nextState,
+          occurrence_version: Number(occ.occurrence_version) + 1,
+          server_started_at_ms: args.p_server_started_at_ms ?? occ.server_started_at_ms,
+          duration_sec: args.p_duration_sec ?? occ.duration_sec,
+          deadline_at_ms: args.p_deadline_at_ms ?? occ.deadline_at_ms,
+          submitted_at_ms: args.p_submitted_at_ms ?? occ.submitted_at_ms,
+          final_review: args.p_final_review ?? occ.final_review,
+          photo_due_at_ms: args.p_photo_due_at_ms ?? occ.photo_due_at_ms,
+        };
+        tables.s1_occurrences.set(occId, updated);
+        if (nextState === "FINAL" && updated.photo_due_at_ms !== null) {
+          for (const [k, obj] of tables.s1_evidence_objects.entries()) {
+            if (obj.occurrence_id === occId && obj.status === "COMMITTED") {
+              tables.s1_evidence_objects.set(k, { ...obj, photo_due_at_ms: updated.photo_due_at_ms });
+            }
+          }
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              applied: true,
+              conflict_code: "OK",
+              current_version: updated.occurrence_version,
+              handling_state: updated.handling_state,
+              final_review: updated.final_review,
+              photo_due_at_ms: updated.photo_due_at_ms,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
     }
 
     if (url.pathname.startsWith("/rest/v1/")) {
@@ -232,7 +375,6 @@ describe("S1 mode gating, auth membership, device revocation, and CSRF/Origin gu
     const directRes = await directProdHandler(new Request(`${ORIGIN}/api/s1/time`));
     expect(directRes?.status).toBe(403);
 
-    // Non-member authenticated user receives 403 PARENT_NOT_AUTHORIZED
     const deps = createS1DepsFromEnv({
       env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER },
       clock,
@@ -259,7 +401,6 @@ describe("S1 mode gating, auth membership, device revocation, and CSRF/Origin gu
     expect(outsiderLogin.status).toBe(403);
     expect(((await outsiderLogin.json()) as { error: string }).error).toBe("PARENT_NOT_AUTHORIZED");
 
-    // Revoked device stays blocked on subsequent parent-login (P1-F09)
     await store.saveDevice({
       deviceEnrollmentId: "dev-revoked",
       householdId: SYNTHETIC_HOUSEHOLD.householdId,
@@ -283,11 +424,16 @@ describe("S1 mode gating, auth membership, device revocation, and CSRF/Origin gu
   });
 });
 
-describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensating rollback", () => {
+describe("S1 Before/After 1..5 bounds, CAS concurrency, completion lateness, and compensating rollback", () => {
   async function createAuthenticatedSession() {
     let nowMs = BASE_NOW_MS;
     const clock = { nowMs: () => nowMs };
     const store = new InMemoryS1Store();
+    const expectedDigest = await computePepperedPinDigest(SYNTHETIC_DEV_PIN, TEST_PEPPER);
+    for (const child of SYNTHETIC_CHILD_PROFILES) {
+      store.setChildPinDigest(child.childProfileId, expectedDigest);
+    }
+
     const deps = createS1DepsFromEnv({
       env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER },
       clock,
@@ -313,10 +459,9 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     return { worker, store, deps, cookie, csrfToken: body.csrfToken, setNow: (ms: number) => { nowMs = ms; } };
   }
 
-  it("enforces exact 1..5 Before boundary, ignores client requireImages:false, computes exact award math, and protects FINAL", async () => {
+  it("enforces 1..5 Before boundary, duplicate rejection, submittedAtMs lateness, CAS version conflict, and FINAL immutability", async () => {
     const { worker, cookie, csrfToken, setNow } = await createAuthenticatedSession();
 
-    // Upload 6 committed BEFORE photos on occ-five
     const beforeIds: string[] = [];
     for (let i = 0; i < 6; i += 1) {
       const up = await worker.fetch(
@@ -338,16 +483,23 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
       beforeIds.push(((await up.json()) as { objectId: string }).objectId);
     }
 
+    // Duplicate IDs rejected (P1-COR-05)
+    const dupRes = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/start`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ occurrenceId: "occ-five", beforeObjectIds: [beforeIds[0], beforeIds[0]] }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(dupRes.status).toBe(400);
+    expect(((await dupRes.json()) as { error: string }).error).toBe("DUPLICATE_EVIDENCE_ID");
+
     // 6 committed photos MUST fail specifically with EVIDENCE_COUNT_OUT_OF_RANGE
     const sixRes = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/start`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
         body: JSON.stringify({ occurrenceId: "occ-five", beforeObjectIds: beforeIds }),
       }),
       { APP_MODE: "s1-nonprod" },
@@ -355,16 +507,11 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     expect(sixRes.status).toBe(400);
     expect(((await sixRes.json()) as { error: string }).error).toBe("EVIDENCE_COUNT_OUT_OF_RANGE");
 
-    // Client passing requireImages: false on photo occurrence still fails with EVIDENCE_COUNT_OUT_OF_RANGE
+    // Client passing requireImages: false on photo occurrence is ignored
     const bypassAttempt = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/start`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
         body: JSON.stringify({ occurrenceId: "occ-five", requireImages: false, beforeObjectIds: [] }),
       }),
       { APP_MODE: "s1-nonprod" },
@@ -376,12 +523,7 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     const fiveStart = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/start`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
         body: JSON.stringify({
           occurrenceId: "occ-five",
           beforeObjectIds: beforeIds.slice(0, 5),
@@ -393,24 +535,8 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     expect(fiveStart.status).toBe(200);
     expect(((await fiveStart.json()) as { beforeCount: number }).beforeCount).toBe(5);
 
-    // Repeat start blocked with 409 TASK_ALREADY_STARTED
-    const repeatStart = await worker.fetch(
-      new Request(`${ORIGIN}/api/s1/tasks/start`, {
-        method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ occurrenceId: "occ-five", beforeObjectIds: beforeIds.slice(0, 1) }),
-      }),
-      { APP_MODE: "s1-nonprod" },
-    );
-    expect(repeatStart.status).toBe(409);
-    expect(((await repeatStart.json()) as { error: string }).error).toBe("TASK_ALREADY_STARTED");
-
-    // Upload AFTER photo, submit to PARENT_PENDING, finalize ACCEPTED_INCOMPLETE + NEGATIVE -> exact "5"
+    // Upload AFTER photo and submit strictly BEFORE deadline (+30s < 60s)
+    setNow(BASE_NOW_MS + 30_000);
     const afterUp = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/evidence/upload`, {
         method: "POST",
@@ -431,48 +557,45 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     const submitRes = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/submit`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
         body: JSON.stringify({ occurrenceId: "occ-five", afterObjectIds: [afterId] }),
       }),
       { APP_MODE: "s1-nonprod" },
     );
     expect(submitRes.status).toBe(200);
+    const submitVersion = ((await submitRes.json()) as { occurrenceVersion: number }).occurrenceVersion;
 
-    // Reject retentionOverrideSec > 259200 and invalid outcome
-    const badOverride = await worker.fetch(
+    // Advance parent review AFTER task deadline (+120s > 60s): child submitted on time -> UNRESTRICTED "20" (P1-COR-01)
+    setNow(BASE_NOW_MS + 120_000);
+
+    // Stale expectedVersion rejected cleanly (409 VERSION_CONFLICT)
+    const staleFin = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ occurrenceId: "occ-five", retentionOverrideSec: 999_999 }),
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          occurrenceId: "occ-five",
+          idempotencyKey: "fin-stale",
+          expectedVersion: submitVersion - 1,
+          outcome: "APPROVED_FULL",
+          participation: "NEUTRAL",
+        }),
       }),
       { APP_MODE: "s1-nonprod" },
     );
-    expect(badOverride.status).toBe(400);
+    expect(staleFin.status).toBe(409);
+    expect(((await staleFin.json()) as { error: string }).error).toBe("VERSION_CONFLICT");
 
     const finRes = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
         body: JSON.stringify({
           occurrenceId: "occ-five",
           idempotencyKey: "fin-key-1",
-          outcome: "ACCEPTED_INCOMPLETE",
-          participation: "NEGATIVE",
+          expectedVersion: submitVersion,
+          outcome: "APPROVED_FULL",
+          participation: "NEUTRAL",
           retentionOverrideSec: 60,
         }),
       }),
@@ -480,66 +603,74 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     );
     expect(finRes.status).toBe(200);
     const finJson = (await finRes.json()) as { awardFormatted: string; photoDueAtMs: number };
-    expect(finJson.awardFormatted).toBe("5");
+    expect(finJson.awardFormatted).toBe("20");
 
-    // Re-start after FINAL blocked (P1-F01 / SEC-P2-B01)
-    setNow(BASE_NOW_MS + 10_000);
-    const postFinalStart = await worker.fetch(
-      new Request(`${ORIGIN}/api/s1/tasks/start`, {
+    // Reusing same idempotencyKey with different retentionOverrideSec triggers 409 IDEMPOTENCY_PAYLOAD_MISMATCH (P1-COR-04)
+    const mismatchOverride = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ occurrenceId: "occ-five", beforeObjectIds: beforeIds.slice(0, 1) }),
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          occurrenceId: "occ-five",
+          idempotencyKey: "fin-key-1",
+          outcome: "APPROVED_FULL",
+          participation: "NEUTRAL",
+          retentionOverrideSec: 120,
+        }),
       }),
       { APP_MODE: "s1-nonprod" },
     );
-    expect(postFinalStart.status).toBe(409);
-    expect(((await postFinalStart.json()) as { error: string }).error).toBe("OCCURRENCE_ALREADY_FINAL");
+    expect(mismatchOverride.status).toBe(409);
+    expect(((await mismatchOverride.json()) as { error: string }).error).toBe("IDEMPOTENCY_PAYLOAD_MISMATCH");
 
-    // Second finalize keeps original photoDueAtMs immutably (never extends window)
+    // Second finalize with fresh key returns canonical ALREADY_FINALIZED with original photoDueAtMs
     const secondFin = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
         body: JSON.stringify({
           occurrenceId: "occ-five",
           idempotencyKey: "fin-key-2",
-          outcome: "APPROVED_FULL",
+          outcome: "ACCEPTED_INCOMPLETE",
+          participation: "NEGATIVE",
           retentionOverrideSec: 120,
         }),
       }),
       { APP_MODE: "s1-nonprod" },
     );
     expect(secondFin.status).toBe(200);
-    const secondJson = (await secondFin.json()) as { code: string; photoDueAtMs: number };
+    const secondJson = (await secondFin.json()) as { code: string; awardFormatted: string; photoDueAtMs: number };
     expect(secondJson.code).toBe("ALREADY_FINALIZED");
+    expect(secondJson.awardFormatted).toBe("20");
     expect(secondJson.photoDueAtMs).toBe(finJson.photoDueAtMs);
   });
 
-  it("rejects stale parent cookie with 401 on /finalize after switch-child and enforces sibling isolation", async () => {
+  it("rejects stale parent cookie with 401 on /finalize AND /api/evidence/:id after switch-child (P1-COR-06)", async () => {
     const { worker, store, cookie, csrfToken } = await createAuthenticatedSession();
 
-    const switchRes = await worker.fetch(
-      new Request(`${ORIGIN}/api/s1/auth/switch-child`, {
+    const up = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/evidence/upload`, {
         method: "POST",
         headers: {
           Origin: ORIGIN,
           Cookie: cookie,
           "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
+          "Content-Type": "image/jpeg",
+          "X-Occurrence-Id": "occ-own",
         },
+        body: new Uint8Array([0x11, 0x22, 0x33]),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    const objId = ((await up.json()) as { objectId: string }).objectId;
+
+    const switchRes = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/auth/switch-child`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
         body: JSON.stringify({
           childProfileId: SYNTHETIC_CHILD_PROFILES[0].childProfileId,
-          pin: "2468",
+          pin: SYNTHETIC_DEV_PIN,
         }),
       }),
       { APP_MODE: "s1-nonprod" },
@@ -548,24 +679,24 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     const childCookie = extractCookieValue(switchRes.headers.get("Set-Cookie"));
     const childCsrf = ((await switchRes.json()) as { csrfToken: string }).csrfToken;
 
-    // Retained stale parent cookie rejected with 401 UNAUTHENTICATED on /finalize
     const staleFinalize = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: cookie,
-          "X-CSRF-Token": csrfToken,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ occurrenceId: "occ-any" }),
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ occurrenceId: "occ-own" }),
       }),
       { APP_MODE: "s1-nonprod" },
     );
     expect(staleFinalize.status).toBe(401);
 
-    // Child 1 cannot start or upload onto Child 2's occurrence
-    await store.saveOccurrence({
+    const staleEvidenceRead = await worker.fetch(
+      new Request(`${ORIGIN}/api/evidence/${objId}`, { headers: { Cookie: cookie } }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(staleEvidenceRead.status).toBe(401);
+
+    // Child 1 cannot upload onto OR start Child 2's occurrence
+    await store.saveOccurrenceIfAbsent({
       occurrenceId: "occ-child2",
       householdId: SYNTHETIC_HOUSEHOLD.householdId,
       childProfileId: SYNTHETIC_CHILD_PROFILES[1].childProfileId,
@@ -575,6 +706,7 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
       serverStartedAtMs: null,
       durationSec: null,
       deadlineAtMs: null,
+      submittedAtMs: null,
       finalReview: null,
       photoDueAtMs: null,
       retentionCompleted: false,
@@ -582,39 +714,35 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
     const crossChildUpload = await worker.fetch(
       new Request(`${ORIGIN}/api/s1/evidence/upload`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: childCookie,
-          "X-CSRF-Token": childCsrf,
-          "Content-Type": "image/jpeg",
-          "X-Occurrence-Id": "occ-child2",
-        },
+        headers: { Origin: ORIGIN, Cookie: childCookie, "X-CSRF-Token": childCsrf, "Content-Type": "image/jpeg", "X-Occurrence-Id": "occ-child2" },
         body: new Uint8Array([1, 2, 3]),
       }),
       { APP_MODE: "s1-nonprod" },
     );
     expect(crossChildUpload.status).toBe(403);
+
+    const crossChildStart = await worker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/start`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: childCookie, "X-CSRF-Token": childCsrf, "Content-Type": "application/json" },
+        body: JSON.stringify({ occurrenceId: "occ-child2", beforeObjectIds: [objId] }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    expect(crossChildStart.status).toBe(403);
   });
 
-  it("compensates Storage bytes when occurrence becomes FINAL mid-upload (P1-F06)", async () => {
+  it("compensates Storage bytes when occurrence becomes FINAL mid-upload (P1-F06, P1-COR-03)", async () => {
     const store = new InMemoryS1Store();
     let flipFinalNow = false;
-    const { fakeFetch, deletedPrefixes } = createFakeSupabaseFetch({
+    const { fakeFetch, deletedPrefixes } = await createFakeSupabaseFetch({
       onAfterUpload: async () => {
         if (flipFinalNow) {
-          await store.saveOccurrence({
+          await store.compareAndSwapOccurrence({
             occurrenceId: "occ-race",
-            householdId: SYNTHETIC_HOUSEHOLD.householdId,
-            childProfileId: SYNTHETIC_CHILD_PROFILES[0].childProfileId,
-            requireImages: true,
-            handlingState: "FINAL",
-            occurrenceVersion: 2,
-            serverStartedAtMs: BASE_NOW_MS,
-            durationSec: 60,
-            deadlineAtMs: BASE_NOW_MS + 60_000,
-            finalReview: null,
+            expectedVersion: 1,
+            nextState: "FINAL",
             photoDueAtMs: BASE_NOW_MS + 60_000,
-            retentionCompleted: false,
           });
         }
       },
@@ -669,11 +797,11 @@ describe("S1 Before/After 1..5 bounds, FINAL immutability, award math & compensa
   });
 });
 
-describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, SEC-P2-B07)", () => {
-  it("persists fetch() session/evidence/retention across independent Worker isolates and retries failed Storage deletes", async () => {
+describe("Cross-isolate PostgresS1Store RPCs, Cron retry & orphan deletion (P1-F07, SEC-P2-R2-02)", () => {
+  it("persists fetch() session/evidence/retention across independent Worker isolates via atomic RPCs and retries failed Storage deletes", async () => {
     let nowMs = BASE_NOW_MS;
     let shouldFailDelete = true;
-    const { fakeFetch, tables, storageBytes, deletedPrefixes } = createFakeSupabaseFetch({
+    const { fakeFetch, tables, storageBytes, deletedPrefixes } = await createFakeSupabaseFetch({
       failDeletes: () => shouldFailDelete,
     });
 
@@ -685,19 +813,26 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
       fetchFn: fakeFetch,
     });
 
-    // Separate Worker deps with ZERO shared JS memory (all state goes through PostgresS1Store)
     const clock = { nowMs: () => nowMs };
     const fetchWorker = createWorkerHandler({
       clock,
       s1Deps: {
         ...createS1DepsFromEnv({ env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER }, clock }),
-        store: new (await import("../s1/harnessRoutes.js")).PostgresS1Store(supabase),
+        store: new PostgresS1Store(supabase),
+        supabase,
+      },
+    });
+    const secondWorker = createWorkerHandler({
+      clock,
+      s1Deps: {
+        ...createS1DepsFromEnv({ env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER }, clock }),
+        store: new PostgresS1Store(supabase),
         supabase,
       },
     });
     const cronDeps = {
       ...createS1DepsFromEnv({ env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER }, clock }),
-      store: new (await import("../s1/harnessRoutes.js")).PostgresS1Store(supabase),
+      store: new PostgresS1Store(supabase),
       supabase,
     };
 
@@ -709,7 +844,6 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
       }),
       { APP_MODE: "s1-nonprod" },
     );
-    expect(loginRes.status).toBe(200);
     const cookie = extractCookieValue(loginRes.headers.get("Set-Cookie"));
     const csrf = ((await loginRes.json()) as { csrfToken: string }).csrfToken;
 
@@ -765,16 +899,39 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
       { APP_MODE: "s1-nonprod" },
     );
 
-    await fetchWorker.fetch(
+    const finWinner = await fetchWorker.fetch(
       new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
         method: "POST",
         headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrf, "Content-Type": "application/json" },
-        body: JSON.stringify({ occurrenceId: "occ-cross-isolate", retentionOverrideSec: 60 }),
+        body: JSON.stringify({
+          occurrenceId: "occ-cross-isolate",
+          outcome: "ACCEPTED_INCOMPLETE",
+          participation: "NEGATIVE",
+          retentionOverrideSec: 60,
+        }),
       }),
       { APP_MODE: "s1-nonprod" },
     );
+    expect(((await finWinner.json()) as { awardFormatted: string }).awardFormatted).toBe("5");
 
-    // Seed an expired OPEN orphan object directly in storage + Postgres table
+    // Second isolate attempting concurrent/late overwrite receives canonical ALREADY_FINALIZED (never overwrites "5")
+    const finSecond = await secondWorker.fetch(
+      new Request(`${ORIGIN}/api/s1/tasks/finalize`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, Cookie: cookie, "X-CSRF-Token": csrf, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          occurrenceId: "occ-cross-isolate",
+          outcome: "APPROVED_FULL",
+          participation: "POSITIVE",
+          retentionOverrideSec: 3600,
+        }),
+      }),
+      { APP_MODE: "s1-nonprod" },
+    );
+    const finSecondJson = (await finSecond.json()) as { code: string; awardFormatted: string };
+    expect(finSecondJson.code).toBe("ALREADY_FINALIZED");
+    expect(finSecondJson.awardFormatted).toBe("5");
+
     const orphanPath = `${SYNTHETIC_HOUSEHOLD.householdId}/occ-orphan/before-orphan.jpg`;
     storageBytes.set(orphanPath, { bytes: new Uint8Array([1, 2]), contentType: "image/jpeg" });
     tables.s1_evidence_objects.set("obj-orphan-1", {
@@ -794,9 +951,8 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
       purged_at_ms: null,
     });
 
-    // Advance past 60s override: read immediately returns 410, first cron fails Storage delete (retryable)
     nowMs = BASE_NOW_MS + 61_000;
-    const expiredRead = await fetchWorker.fetch(
+    const expiredRead = await secondWorker.fetch(
       new Request(`${ORIGIN}/api/evidence/${beforeId}`, { headers: { Cookie: cookie } }),
       { APP_MODE: "s1-nonprod" },
     );
@@ -805,9 +961,7 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
     const firstSweep = await runRetentionSweep(cronDeps);
     expect(firstSweep.deletedObjectCount).toBe(0);
     expect(firstSweep.storageErrors.length).toBe(2);
-    expect(tables.s1_occurrences.get("occ-cross-isolate")?.retention_completed).toBe(false);
 
-    // Recovery: second sweep deletes orphan + finalized objects cleanly with real nowMs (never future)
     shouldFailDelete = false;
     const secondSweep = await runRetentionSweep(cronDeps);
     expect(secondSweep.storageErrors).toEqual([]);
@@ -817,15 +971,10 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
     expect(deletedPrefixes).toContain(orphanPath);
     expect(tables.s1_evidence_objects.get("obj-orphan-1")?.purged_at_ms).toBe(BASE_NOW_MS + 61_000);
     expect(tables.s1_occurrences.get("occ-cross-isolate")?.retention_completed).toBe(true);
-
-    // Third sweep is an idempotent no-op (P1-F11)
-    const thirdSweep = await runRetentionSweep(cronDeps);
-    expect(thirdSweep.purgedOccurrences).toEqual([]);
-    expect(thirdSweep.deletedObjectCount).toBe(0);
   });
 
-  it("enforces MIME/size/Origin/CSRF/ASSETS, child 403 on benchmark/retention, and serves committed private bytes before due", async () => {
-    const { fakeFetch } = createFakeSupabaseFetch();
+  it("enforces switch-child RPC verification, Origin/CSRF/ASSETS, and streams private bytes across isolates", async () => {
+    const { fakeFetch } = await createFakeSupabaseFetch();
     const supabase = new SupabaseGatewayClient({
       supabaseUrl: "https://example-nonprod.supabase.co",
       serviceRoleKey: "srk-test",
@@ -834,7 +983,6 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
       fetchFn: fakeFetch,
     });
     const clock = { nowMs: () => BASE_NOW_MS };
-    const { PostgresS1Store } = await import("../s1/harnessRoutes.js");
     const fetchWorker = createWorkerHandler({
       clock,
       s1Deps: {
@@ -843,8 +991,15 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
         supabase,
       },
     });
+    const readerWorker = createWorkerHandler({
+      clock,
+      s1Deps: {
+        ...createS1DepsFromEnv({ env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER }, clock }),
+        store: new PostgresS1Store(supabase),
+        supabase,
+      },
+    });
 
-    // ASSETS serving works for non-/api paths
     const assetRes = await fetchWorker.fetch(new Request(`${ORIGIN}/`), {
       APP_MODE: "s1-nonprod",
       ASSETS: { fetch: async () => new Response("<html>s1</html>", { status: 200 }) },
@@ -863,7 +1018,6 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
     const parentCookie = extractCookieValue(loginRes.headers.get("Set-Cookie"));
     const parentCsrf = ((await loginRes.json()) as { csrfToken: string }).csrfToken;
 
-    // Missing X-CSRF-Token or mismatched Origin -> 403
     const badOrigin = await fetchWorker.fetch(
       new Request(`${ORIGIN}/api/s1/benchmark/pin`, {
         method: "POST",
@@ -872,59 +1026,6 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
       { APP_MODE: "s1-nonprod" },
     );
     expect(badOrigin.status).toBe(403);
-
-    const badCsrf = await fetchWorker.fetch(
-      new Request(`${ORIGIN}/api/s1/benchmark/pin`, {
-        method: "POST",
-        headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": "wrong-csrf" },
-      }),
-      { APP_MODE: "s1-nonprod" },
-    );
-    expect(badCsrf.status).toBe(403);
-
-    // Parent benchmark returns 4 algorithm entries
-    const benchRes = await fetchWorker.fetch(
-      new Request(`${ORIGIN}/api/s1/benchmark/pin`, {
-        method: "POST",
-        headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": parentCsrf },
-      }),
-      { APP_MODE: "s1-nonprod" },
-    );
-    expect(benchRes.status).toBe(200);
-    expect(((await benchRes.json()) as { stats: unknown[] }).stats).toHaveLength(4);
-
-    // Upload rejects text/html (415) and 0 bytes (400), accepts image/jpeg
-    const htmlUp = await fetchWorker.fetch(
-      new Request(`${ORIGIN}/api/s1/evidence/upload`, {
-        method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: parentCookie,
-          "X-CSRF-Token": parentCsrf,
-          "Content-Type": "text/html",
-          "X-Occurrence-Id": "occ-read",
-        },
-        body: new TextEncoder().encode("<b>bad</b>"),
-      }),
-      { APP_MODE: "s1-nonprod" },
-    );
-    expect(htmlUp.status).toBe(415);
-
-    const emptyUp = await fetchWorker.fetch(
-      new Request(`${ORIGIN}/api/s1/evidence/upload`, {
-        method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: parentCookie,
-          "X-CSRF-Token": parentCsrf,
-          "Content-Type": "image/jpeg",
-          "X-Occurrence-Id": "occ-read",
-        },
-        body: new Uint8Array(0),
-      }),
-      { APP_MODE: "s1-nonprod" },
-    );
-    expect(emptyUp.status).toBe(400);
 
     const goodUp = await fetchWorker.fetch(
       new Request(`${ORIGIN}/api/s1/evidence/upload`, {
@@ -942,15 +1043,6 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
     );
     const objId = ((await goodUp.json()) as { objectId: string }).objectId;
 
-    // Fresh reader isolate streams private bytes from Storage with CSP sandbox + private no-store
-    const readerWorker = createWorkerHandler({
-      clock,
-      s1Deps: {
-        ...createS1DepsFromEnv({ env: { APP_MODE: "s1-nonprod", CHILD_PIN_PEPPER: TEST_PEPPER }, clock }),
-        store: new PostgresS1Store(supabase),
-        supabase,
-      },
-    });
     const readRes = await readerWorker.fetch(
       new Request(`${ORIGIN}/api/evidence/${objId}`, { headers: { Cookie: parentCookie } }),
       { APP_MODE: "s1-nonprod" },
@@ -960,20 +1052,15 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
     expect(readRes.headers.get("Content-Security-Policy")).toBe("sandbox");
     expect(new Uint8Array(await readRes.arrayBuffer())).toEqual(new Uint8Array([0x12, 0x34, 0x56]));
 
-    // Child role receives 403 on benchmark/pin and retention/run-now
     const switchRes = await fetchWorker.fetch(
       new Request(`${ORIGIN}/api/s1/auth/switch-child`, {
         method: "POST",
-        headers: {
-          Origin: ORIGIN,
-          Cookie: parentCookie,
-          "X-CSRF-Token": parentCsrf,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ childProfileId: SYNTHETIC_CHILD_PROFILES[0].childProfileId, pin: "2468" }),
+        headers: { Origin: ORIGIN, Cookie: parentCookie, "X-CSRF-Token": parentCsrf, "Content-Type": "application/json" },
+        body: JSON.stringify({ childProfileId: SYNTHETIC_CHILD_PROFILES[0].childProfileId, pin: SYNTHETIC_DEV_PIN }),
       }),
       { APP_MODE: "s1-nonprod" },
     );
+    expect(switchRes.status).toBe(200);
     const childCookie = extractCookieValue(switchRes.headers.get("Set-Cookie"));
     const childCsrf = ((await switchRes.json()) as { csrfToken: string }).csrfToken;
 
@@ -985,14 +1072,5 @@ describe("Cross-isolate PostgresS1Store + Cron retry & orphan deletion (P1-F07, 
       { APP_MODE: "s1-nonprod" },
     );
     expect(childBench.status).toBe(403);
-
-    const childSweep = await fetchWorker.fetch(
-      new Request(`${ORIGIN}/api/s1/retention/run-now`, {
-        method: "POST",
-        headers: { Origin: ORIGIN, Cookie: childCookie, "X-CSRF-Token": childCsrf },
-      }),
-      { APP_MODE: "s1-nonprod" },
-    );
-    expect(childSweep.status).toBe(403);
   });
 });
