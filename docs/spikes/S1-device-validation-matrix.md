@@ -26,7 +26,8 @@ Apply both SQL migrations to the non-prod Supabase project via **Supabase Dashbo
 Create a non-prod Supabase Auth Parent user in **Authentication -> Users** (record its `<PARENT_AUTH_UUID>` and `<PARENT_EMAIL>`), generate strong random secrets locally (do **NOT** commit secrets):
 - `<CHILD_PIN_PEPPER>`: 32+ hex bytes
 - `<APP_SESSION_SECRET>`: 32+ hex bytes
-- Compute `<PEPPERSHA256>` = lowercase SHA-256 hex of `${CHILD_PIN_PEPPER}:2468` (matching `computePepperedPinDigest("2468", CHILD_PIN_PEPPER)`).
+- `<DEV_TEST_PIN>`: operator-chosen non-prod PIN (kept offline / never committed to source or bundle)
+- Compute `<PEPPERSHA256>` = lowercase SHA-256 hex of `${CHILD_PIN_PEPPER}:${DEV_TEST_PIN}` (matching `computePepperedPinDigest(DEV_TEST_PIN, CHILD_PIN_PEPPER)`).
 
 Run in Supabase SQL Editor:
 ```sql

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { DraftMetadataStore } from "../draftStore";
-import { validateTrayCount } from "../imageCompress";
+import {
+  compressEvidenceImage,
+  resolveAllowedEvidenceMime,
+  validateTrayCount,
+} from "../imageCompress";
 import {
   computeServerOffsetMs,
   evaluateTimerTick,
@@ -84,14 +88,57 @@ describe("S1 Server-Anchored Timer (±1h Skew & Foreground Cue Suppression)", ()
     expect(returnFgTick.cue75Triggered).toBe(false);
     expect(returnFgTick.remainingMs).toBe(18_000);
   });
+
+  it("suppresses 50%+75% burst when iOS/iPadOS suspends JS during hidden gap (no background tick)", () => {
+    const startMs = 1_800_000_000_000;
+    const deadlineAtMs = startMs + 100_000;
+
+    // Last foreground tick before screen lock was at 30% (neither cue handled).
+    const preLock = evaluateTimerTick({
+      serverStartedAtMs: startMs,
+      deadlineAtMs,
+      clientNowMs: startMs + 30_000,
+      serverOffsetMs: 0,
+      isForeground: true,
+      firedCues: { cue50Handled: false, cue75Handled: false },
+    });
+    expect(preLock.nextFiredCues).toEqual({ cue50Handled: false, cue75Handled: false });
+
+    // iOS froze setInterval while locked; user unlocks at 82% elapsed with resumedFromBackground=true.
+    const resumed = evaluateTimerTick({
+      serverStartedAtMs: startMs,
+      deadlineAtMs,
+      clientNowMs: startMs + 82_000,
+      serverOffsetMs: 0,
+      isForeground: true,
+      resumedFromBackground: true,
+      firedCues: preLock.nextFiredCues,
+    });
+    expect(resumed.cue50Triggered).toBe(false);
+    expect(resumed.cue75Triggered).toBe(false);
+    expect(resumed.suppressedWhileBackground).toEqual(["50", "75"]);
+    expect(resumed.nextFiredCues).toEqual({ cue50Handled: true, cue75Handled: true });
+  });
 });
 
-describe("S1 Tray Bounds & Metadata-Only Draft Store", () => {
+describe("S1 Tray Bounds, Strict MIME Validation & Metadata-Only Draft Store", () => {
   it("validates 1..5 photo tray bounds strictly", () => {
     expect(validateTrayCount(0)).toEqual({ ok: false, count: 0, reason: "EMPTY_TRAY" });
     expect(validateTrayCount(1)).toEqual({ ok: true, count: 1, reason: "OK" });
     expect(validateTrayCount(5)).toEqual({ ok: true, count: 5, reason: "OK" });
     expect(validateTrayCount(6)).toEqual({ ok: false, count: 6, reason: "EXCEEDS_MAX_TRAY" });
+  });
+
+  it("rejects unsupported MIME or non-image fallback files instead of mislabeling as image/jpeg (SEC-P2-02)", async () => {
+    expect(resolveAllowedEvidenceMime("image/heic")).toBe("image/heic");
+    expect(resolveAllowedEvidenceMime("", "photo.HEIC")).toBe("image/heic");
+    expect(resolveAllowedEvidenceMime("image/gif", "anim.gif")).toBeNull();
+    expect(resolveAllowedEvidenceMime("text/html", "payload.html")).toBeNull();
+
+    const gifFile = new File([new Uint8Array([0x47, 0x49, 0x46])], "anim.gif", {
+      type: "image/gif",
+    });
+    await expect(compressEvidenceImage(gifFile)).rejects.toThrow("UNSUPPORTED_EVIDENCE_TYPE");
   });
 
   it("persists clean draft metadata and rejects sensitive keys (SEC-001/SEC-002)", async () => {

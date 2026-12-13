@@ -15,6 +15,11 @@ export interface TimerTickInput {
   clientNowMs: number;
   serverOffsetMs: number;
   isForeground: boolean;
+  /**
+   * True on the first tick after returning from a hidden/suspended background interval
+   * so thresholds crossed while JS execution was paused are suppressed without burst replay.
+   */
+  resumedFromBackground?: boolean;
   firedCues: FiredCuesState;
 }
 
@@ -70,10 +75,11 @@ export function evaluateTimerTick(input: TimerTickInput): TimerTickOutput {
 
   let cue50Handled = input.firedCues.cue50Handled;
   let cue75Handled = input.firedCues.cue75Handled;
+  const allowForegroundCue = input.isForeground && !input.resumedFromBackground && !isOverdue;
 
   if (!cue50Handled && elapsedPct >= 50) {
     cue50Handled = true;
-    if (input.isForeground && !isOverdue) {
+    if (allowForegroundCue) {
       cue50Triggered = true;
     } else {
       suppressedWhileBackground.push("50");
@@ -82,7 +88,7 @@ export function evaluateTimerTick(input: TimerTickInput): TimerTickOutput {
 
   if (!cue75Handled && elapsedPct >= 75) {
     cue75Handled = true;
-    if (input.isForeground && !isOverdue) {
+    if (allowForegroundCue) {
       cue75Triggered = true;
     } else {
       suppressedWhileBackground.push("75");

@@ -121,6 +121,11 @@ export function App() {
   // Timer & Audio
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
   const serverOffsetRef = useRef<number>(0);
+  const wasForegroundRef = useRef<boolean>(
+    typeof document !== "undefined" ? document.visibilityState !== "hidden" : true,
+  );
+  const lastTimerSampleMsRef = useRef<number | null>(null);
+  const [resumedFromBg, setResumedFromBg] = useState<boolean>(false);
   const [appMode, setAppMode] = useState<string>("unknown");
   const [serverStartedAtMs, setServerStartedAtMs] = useState<number | null>(null);
   const [deadlineAtMs, setDeadlineAtMs] = useState<number | null>(null);
@@ -218,21 +223,48 @@ export function App() {
     void syncServerTime();
     void refreshMe();
     void draftStoreRef.current?.loadDraft("s1-occ-default").then((draft) => {
-      if (!active || !draft) return;
-      if (draft.uploadedObjectIds.length > 0 && draft.stage === "BEFORE") {
-        recordEvent("DRAFT_RESTORED", "LOCAL_IDB", {
-          occurrenceId: draft.occurrenceId,
-          objectCount: draft.uploadedObjectIds.length,
-        });
+      if (!active || !draft || draft.uploadedObjectIds.length === 0) return;
+      const hydrated: UploadItemTelemetry[] = draft.uploadedObjectIds.map((id) => ({
+        objectId: id,
+        stage: draft.stage,
+        mimeType: "image/jpeg",
+        originalBytes: 0,
+        compressedBytes: 0,
+        width: null,
+        height: null,
+        usedFallback: false,
+        durationMs: 0,
+      }));
+      setOccurrenceId(draft.occurrenceId);
+      setDurationSec(draft.durationSec);
+      if (draft.stage === "BEFORE") {
+        setBeforeUploads(hydrated);
+      } else {
+        setAfterUploads(hydrated);
       }
+      const lastId = draft.uploadedObjectIds[draft.uploadedObjectIds.length - 1];
+      if (lastId) {
+        setProbeObjectId(lastId);
+      }
+      recordEvent("DRAFT_RESTORED", "LOCAL_IDB", {
+        occurrenceId: draft.occurrenceId,
+        stage: draft.stage,
+        objectCount: draft.uploadedObjectIds.length,
+      });
     });
 
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
     const onVisibility = () => {
       const fg = document.visibilityState !== "hidden";
+      const now = Date.now();
+      if (fg && !wasForegroundRef.current) {
+        setResumedFromBg(true);
+      }
+      wasForegroundRef.current = fg;
+      lastTimerSampleMsRef.current = now;
       setIsForeground(fg);
-      setTickNowMs(Date.now());
+      setTickNowMs(now);
       recordEvent("VISIBILITY", fg ? "FOREGROUND" : "BACKGROUND", {
         serverOffsetMs: serverOffsetRef.current,
       });
@@ -252,10 +284,17 @@ export function App() {
 
   useEffect(() => {
     if (serverStartedAtMs === null || deadlineAtMs === null) {
+      lastTimerSampleMsRef.current = null;
       return;
     }
+    lastTimerSampleMsRef.current = Date.now();
     const id = window.setInterval(() => {
-      setTickNowMs(Date.now());
+      const now = Date.now();
+      if (lastTimerSampleMsRef.current !== null && now - lastTimerSampleMsRef.current > 5_000) {
+        setResumedFromBg(true);
+      }
+      lastTimerSampleMsRef.current = now;
+      setTickNowMs(now);
     }, 1000);
     return () => window.clearInterval(id);
   }, [deadlineAtMs, serverStartedAtMs]);
@@ -270,13 +309,17 @@ export function App() {
       clientNowMs: tickNowMs,
       serverOffsetMs,
       isForeground,
+      resumedFromBackground: resumedFromBg,
       firedCues,
     });
-  }, [deadlineAtMs, firedCues, isForeground, serverOffsetMs, serverStartedAtMs, tickNowMs]);
+  }, [deadlineAtMs, firedCues, isForeground, resumedFromBg, serverOffsetMs, serverStartedAtMs, tickNowMs]);
 
   useEffect(() => {
     if (!timerSnapshot) {
       return;
+    }
+    if (resumedFromBg) {
+      setResumedFromBg(false);
     }
     if (
       timerSnapshot.nextFiredCues.cue50Handled !== firedCues.cue50Handled ||
@@ -299,7 +342,7 @@ export function App() {
         });
       }
     }
-  }, [firedCues.cue50Handled, firedCues.cue75Handled, recordEvent, timerSnapshot]);
+  }, [firedCues.cue50Handled, firedCues.cue75Handled, recordEvent, resumedFromBg, timerSnapshot]);
 
   async function postJson<T extends Record<string, unknown>>(
     path: string,
@@ -398,10 +441,19 @@ export function App() {
       return;
     }
 
-    const uploaded: UploadItemTelemetry[] = [];
+    let runningList = [...currentList];
+    let confirmedCount = 0;
     for (const file of files) {
       setStatusMessage(`Compressing ${file.name} (${stage})...`);
-      const compressed = await compressEvidenceImage(file);
+      let compressed;
+      try {
+        compressed = await compressEvidenceImage(file);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "UNSUPPORTED_EVIDENCE_TYPE";
+        setStatusMessage(msg);
+        recordEvent("EVIDENCE_REJECTED_CLIENT", "UNSUPPORTED", { stage, fileName: file.name, error: msg });
+        return;
+      }
       let res: Response;
       try {
         res = await fetch("/api/s1/evidence/upload", {
@@ -432,7 +484,7 @@ export function App() {
         recordEvent("EVIDENCE_UPLOAD", res.status, { stage, error: body.error ?? "ERROR" });
         return;
       }
-      uploaded.push({
+      const uploadedItem: UploadItemTelemetry = {
         objectId: body.objectId,
         stage,
         mimeType: compressed.mimeType,
@@ -442,8 +494,22 @@ export function App() {
         height: compressed.height,
         usedFallback: compressed.usedFallback,
         durationMs: compressed.durationMs,
-      });
+      };
+      runningList = [...runningList, uploadedItem];
+      confirmedCount += 1;
+      if (stage === "BEFORE") {
+        setBeforeUploads(runningList);
+      } else {
+        setAfterUploads(runningList);
+      }
       setProbeObjectId(body.objectId);
+      await draftStoreRef.current?.saveDraft({
+        occurrenceId,
+        stage,
+        uploadedObjectIds: runningList.map((u) => u.objectId),
+        durationSec,
+        updatedAtMs: Date.now(),
+      });
       recordEvent("EVIDENCE_UPLOAD", res.status, {
         stage,
         objectId: body.objectId,
@@ -453,21 +519,7 @@ export function App() {
         usedFallback: compressed.usedFallback,
       });
     }
-
-    const nextList = [...currentList, ...uploaded];
-    if (stage === "BEFORE") {
-      setBeforeUploads(nextList);
-    } else {
-      setAfterUploads(nextList);
-    }
-    await draftStoreRef.current?.saveDraft({
-      occurrenceId,
-      stage,
-      uploadedObjectIds: nextList.map((u) => u.objectId),
-      durationSec,
-      updatedAtMs: Date.now(),
-    });
-    setStatusMessage(`Uploaded ${uploaded.length} ${stage} photo(s).`);
+    setStatusMessage(`Uploaded ${confirmedCount} ${stage} photo(s).`);
   }
 
   async function handleStartTask() {
@@ -731,7 +783,7 @@ export function App() {
             style={inputStyle}
             value={childPin}
             onChange={(e) => setChildPin(e.target.value)}
-            placeholder="Child PIN (e.g. 2468)"
+            placeholder="Enter child PIN"
           />
           <button type="button" style={buttonStyle} onClick={() => void handleSwitchChild()}>
             Switch Child (Revoke Parent)

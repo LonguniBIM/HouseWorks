@@ -36,8 +36,11 @@ export function validateTrayCount(count: number): TrayCountValidation {
   return { ok: true, count, reason: "OK" };
 }
 
-function normalizeAllowedMime(rawType: string): string {
+export function resolveAllowedEvidenceMime(rawType: string, fileName = ""): string | null {
   const lower = rawType.trim().toLowerCase();
+  if (lower === "image/jpg") {
+    return "image/jpeg";
+  }
   if (
     lower === "image/jpeg" ||
     lower === "image/png" ||
@@ -46,10 +49,14 @@ function normalizeAllowedMime(rawType: string): string {
   ) {
     return lower;
   }
-  if (lower === "image/jpg") {
-    return "image/jpeg";
+  if (lower === "") {
+    const ext = fileName.trim().toLowerCase();
+    if (ext.endsWith(".jpg") || ext.endsWith(".jpeg")) return "image/jpeg";
+    if (ext.endsWith(".png")) return "image/png";
+    if (ext.endsWith(".webp")) return "image/webp";
+    if (ext.endsWith(".heic")) return "image/heic";
   }
-  return "image/jpeg";
+  return null;
 }
 
 function loadHtmlImage(objectUrl: string): Promise<HTMLImageElement> {
@@ -74,7 +81,12 @@ export async function compressEvidenceImage(
   const startedAt = performance.now();
   const maxDim = options?.maxDimension ?? DEFAULT_MAX_DIMENSION;
   const quality = options?.quality ?? DEFAULT_JPEG_QUALITY;
-  const fallbackMime = normalizeAllowedMime(file.type || "image/jpeg");
+  const allowedMime = resolveAllowedEvidenceMime(file.type, file.name);
+  if (!allowedMime) {
+    throw new Error(
+      "UNSUPPORTED_EVIDENCE_TYPE: Select a JPEG, PNG, WebP, or HEIC photo to continue.",
+    );
+  }
 
   if (
     typeof document === "undefined" ||
@@ -83,7 +95,7 @@ export async function compressEvidenceImage(
   ) {
     return {
       blob: file,
-      mimeType: fallbackMime,
+      mimeType: allowedMime,
       originalBytes: file.size,
       compressedBytes: file.size,
       width: null,
@@ -134,7 +146,7 @@ export async function compressEvidenceImage(
   } catch {
     return {
       blob: file,
-      mimeType: fallbackMime,
+      mimeType: allowedMime,
       originalBytes: file.size,
       compressedBytes: file.size,
       width: null,
