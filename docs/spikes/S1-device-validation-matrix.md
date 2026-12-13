@@ -27,18 +27,30 @@ Create a non-prod Supabase Auth Parent user in **Authentication -> Users** (reco
 - `<CHILD_PIN_PEPPER>`: 32+ hex bytes
 - `<APP_SESSION_SECRET>`: 32+ hex bytes
 - `<DEV_TEST_PIN>`: operator-chosen non-prod PIN (kept offline / never committed to source or bundle)
-- Compute `<PEPPERSHA256>` = lowercase SHA-256 hex of `${CHILD_PIN_PEPPER}:${DEV_TEST_PIN}` (matching `computePepperedPinDigest(DEV_TEST_PIN, CHILD_PIN_PEPPER)`).
+- `<PEPPERSHA256>` = lowercase hex of **`HMAC-SHA256(key = CHILD_PIN_PEPPER, data = DEV_TEST_PIN)`** (matching `computePepperedPinDigest(DEV_TEST_PIN, CHILD_PIN_PEPPER)` in `worker/src/auth/pinBenchmark.ts`; can be generated directly in Postgres via `encode(extensions.hmac('<DEV_TEST_PIN>', '<CHILD_PIN_PEPPER>', 'sha256'), 'hex')`).
 
-Run in Supabase SQL Editor:
+Run in Supabase SQL Editor (using the exact `SYNTHETIC_HOUSEHOLD` and `SYNTHETIC_CHILD_PROFILES` UUIDs from `packages/domain/src/fixtures.ts`):
 ```sql
+INSERT INTO households (id, name, iana_timezone)
+VALUES ('00000000-0000-4000-8000-000000000101', 'HouseWorks S1 Non-Prod', 'Asia/Ho_Chi_Minh')
+ON CONFLICT (id) DO NOTHING;
+
 INSERT INTO household_parents (household_id, parent_user_id, parent_email)
-VALUES ('hh-synthetic-01', '<PARENT_AUTH_UUID>', '<PARENT_EMAIL>')
-ON CONFLICT (parent_user_id) DO UPDATE SET parent_email = EXCLUDED.parent_email;
+VALUES ('00000000-0000-4000-8000-000000000101', '<PARENT_AUTH_UUID>', '<PARENT_EMAIL>')
+ON CONFLICT (household_id, parent_user_id) DO UPDATE SET parent_email = EXCLUDED.parent_email;
 
 INSERT INTO s1_child_pins (child_profile_id, household_id, pin_hash)
 VALUES
-  ('child-synth-min-1', 'hh-synthetic-01', extensions.crypt('<PEPPERSHA256>', extensions.gen_salt('bf', 8))),
-  ('child-synth-min-2', 'hh-synthetic-01', extensions.crypt('<PEPPERSHA256>', extensions.gen_salt('bf', 8)))
+  (
+    '00000000-0000-4000-8000-000000000201',
+    '00000000-0000-4000-8000-000000000101',
+    extensions.crypt(encode(extensions.hmac('<DEV_TEST_PIN>', '<CHILD_PIN_PEPPER>', 'sha256'), 'hex'), extensions.gen_salt('bf', 8))
+  ),
+  (
+    '00000000-0000-4000-8000-000000000202',
+    '00000000-0000-4000-8000-000000000101',
+    extensions.crypt(encode(extensions.hmac('<DEV_TEST_PIN>', '<CHILD_PIN_PEPPER>', 'sha256'), 'hex'), extensions.gen_salt('bf', 8))
+  )
 ON CONFLICT (child_profile_id) DO UPDATE SET pin_hash = EXCLUDED.pin_hash;
 ```
 

@@ -43,10 +43,24 @@ interface TelemetryEvent {
   detail: Record<string, unknown>;
 }
 
-const CHILD_OPTIONS = [
-  { id: "child-synth-min-1", label: "Child 1 (child-synth-min-1)" },
-  { id: "child-synth-min-2", label: "Child 2 (child-synth-min-2)" },
+export const S1_SYNTHETIC_CHILD_OPTIONS = [
+  { id: "00000000-0000-4000-8000-000000000201", label: "Synthetic Child Six (...0201)" },
+  { id: "00000000-0000-4000-8000-000000000202", label: "Synthetic Child Ten (...0202)" },
 ] as const;
+
+function toRestoredUploads(ids: string[], stage: "BEFORE" | "AFTER"): UploadItemTelemetry[] {
+  return ids.map((id) => ({
+    objectId: id,
+    stage,
+    mimeType: "image/jpeg",
+    originalBytes: 0,
+    compressedBytes: 0,
+    width: null,
+    height: null,
+    usedFallback: false,
+    durationMs: 0,
+  }));
+}
 
 const cardStyle: React.CSSProperties = {
   background: "#0f172a",
@@ -104,7 +118,7 @@ export function App() {
   const [email, setEmail] = useState<string>("parent-dev@houseworks.test");
   const [password, setPassword] = useState<string>("");
   const [deviceEnrollmentId, setDeviceEnrollmentId] = useState<string>("s1-shared-ipad-01");
-  const [selectedChildId, setSelectedChildId] = useState<string>(CHILD_OPTIONS[0].id);
+  const [selectedChildId, setSelectedChildId] = useState<string>(S1_SYNTHETIC_CHILD_OPTIONS[0].id);
   const [childPin, setChildPin] = useState<string>("");
   const [csrfToken, setCsrfToken] = useState<string>("");
   const [sessionInfo, setSessionInfo] = useState<AuthMeResponse | null>(null);
@@ -113,7 +127,7 @@ export function App() {
   const [occurrenceId, setOccurrenceId] = useState<string>("s1-occ-default");
   const [durationSec, setDurationSec] = useState<number>(60);
   const [retentionOverrideSec, setRetentionOverrideSec] = useState<number>(60);
-  const [occurrenceVersion, setOccurrenceVersion] = useState<number>(1);
+  const [occurrenceVersion, setOccurrenceVersion] = useState<number | null>(null);
   const [beforeUploads, setBeforeUploads] = useState<UploadItemTelemetry[]>([]);
   const [afterUploads, setAfterUploads] = useState<UploadItemTelemetry[]>([]);
   const [probeObjectId, setProbeObjectId] = useState<string>("");
@@ -222,44 +236,44 @@ export function App() {
       });
     void syncServerTime();
     void refreshMe();
-    void draftStoreRef.current?.loadDraft("s1-occ-default").then((draft) => {
-      if (!active || !draft || draft.uploadedObjectIds.length === 0) return;
-      const hydrated: UploadItemTelemetry[] = draft.uploadedObjectIds.map((id) => ({
-        objectId: id,
-        stage: draft.stage,
-        mimeType: "image/jpeg",
-        originalBytes: 0,
-        compressedBytes: 0,
-        width: null,
-        height: null,
-        usedFallback: false,
-        durationMs: 0,
-      }));
-      setOccurrenceId(draft.occurrenceId);
-      setDurationSec(draft.durationSec);
-      if (draft.stage === "BEFORE") {
-        setBeforeUploads(hydrated);
-      } else {
-        setAfterUploads(hydrated);
-      }
-      const lastId = draft.uploadedObjectIds[draft.uploadedObjectIds.length - 1];
-      if (lastId) {
-        setProbeObjectId(lastId);
-      }
-      recordEvent("DRAFT_RESTORED", "LOCAL_IDB", {
-        occurrenceId: draft.occurrenceId,
-        stage: draft.stage,
-        objectCount: draft.uploadedObjectIds.length,
+    void draftStoreRef.current
+      ?.loadLatestDraft()
+      .then((draft) => {
+        if (!active || !draft) return;
+        if (draft.beforeObjectIds.length === 0 && draft.afterObjectIds.length === 0) return;
+        setOccurrenceId(draft.occurrenceId);
+        setDurationSec(draft.durationSec);
+        setOccurrenceVersion(draft.occurrenceVersion);
+        setBeforeUploads(toRestoredUploads(draft.beforeObjectIds, "BEFORE"));
+        setAfterUploads(toRestoredUploads(draft.afterObjectIds, "AFTER"));
+        const lastId =
+          draft.afterObjectIds[draft.afterObjectIds.length - 1] ??
+          draft.beforeObjectIds[draft.beforeObjectIds.length - 1];
+        if (lastId) {
+          setProbeObjectId(lastId);
+        }
+        recordEvent("DRAFT_RESTORED", "LOCAL_IDB", {
+          occurrenceId: draft.occurrenceId,
+          beforeCount: draft.beforeObjectIds.length,
+          afterCount: draft.afterObjectIds.length,
+          occurrenceVersion: draft.occurrenceVersion,
+        });
+      })
+      .catch(() => {
+        recordEvent("DRAFT_RESTORE_SKIPPED", "IDB_ERROR", {});
       });
-    });
 
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      void syncServerTime();
+    };
     const onOffline = () => setIsOnline(false);
     const onVisibility = () => {
       const fg = document.visibilityState !== "hidden";
       const now = Date.now();
       if (fg && !wasForegroundRef.current) {
         setResumedFromBg(true);
+        void syncServerTime();
       }
       wasForegroundRef.current = fg;
       lastTimerSampleMsRef.current = now;
@@ -503,13 +517,26 @@ export function App() {
         setAfterUploads(runningList);
       }
       setProbeObjectId(body.objectId);
-      await draftStoreRef.current?.saveDraft({
-        occurrenceId,
-        stage,
-        uploadedObjectIds: runningList.map((u) => u.objectId),
-        durationSec,
-        updatedAtMs: Date.now(),
-      });
+      const nextBeforeIds =
+        stage === "BEFORE"
+          ? runningList.map((u) => u.objectId)
+          : beforeUploads.map((u) => u.objectId);
+      const nextAfterIds =
+        stage === "AFTER"
+          ? runningList.map((u) => u.objectId)
+          : afterUploads.map((u) => u.objectId);
+      try {
+        await draftStoreRef.current?.saveDraft({
+          occurrenceId,
+          beforeObjectIds: nextBeforeIds,
+          afterObjectIds: nextAfterIds,
+          occurrenceVersion,
+          durationSec,
+          updatedAtMs: Date.now(),
+        });
+      } catch {
+        recordEvent("DRAFT_SAVE_SKIPPED", "IDB_ERROR", { occurrenceId });
+      }
       recordEvent("EVIDENCE_UPLOAD", res.status, {
         stage,
         objectId: body.objectId,
@@ -522,6 +549,43 @@ export function App() {
     setStatusMessage(`Uploaded ${confirmedCount} ${stage} photo(s).`);
   }
 
+  function resetOccurrenceState() {
+    setBeforeUploads([]);
+    setAfterUploads([]);
+    setOccurrenceVersion(null);
+    setServerStartedAtMs(null);
+    setDeadlineAtMs(null);
+    setFiredCues({ cue50Handled: false, cue75Handled: false });
+  }
+
+  function handleOccurrenceIdChange(nextOccurrenceId: string) {
+    setOccurrenceId(nextOccurrenceId);
+    resetOccurrenceState();
+    void draftStoreRef.current
+      ?.loadDraft(nextOccurrenceId)
+      .then((draft) => {
+        if (!draft) return;
+        setDurationSec(draft.durationSec);
+        setOccurrenceVersion(draft.occurrenceVersion);
+        setBeforeUploads(toRestoredUploads(draft.beforeObjectIds, "BEFORE"));
+        setAfterUploads(toRestoredUploads(draft.afterObjectIds, "AFTER"));
+        const lastId =
+          draft.afterObjectIds[draft.afterObjectIds.length - 1] ??
+          draft.beforeObjectIds[draft.beforeObjectIds.length - 1];
+        if (lastId) {
+          setProbeObjectId(lastId);
+        }
+        recordEvent("DRAFT_HYDRATED", "LOCAL_IDB", {
+          occurrenceId: nextOccurrenceId,
+          beforeCount: draft.beforeObjectIds.length,
+          afterCount: draft.afterObjectIds.length,
+        });
+      })
+      .catch(() => {
+        recordEvent("DRAFT_RESTORE_SKIPPED", "IDB_ERROR", { occurrenceId: nextOccurrenceId });
+      });
+  }
+
   async function handleStartTask() {
     const check = validateTrayCount(beforeUploads.length);
     if (!check.ok) {
@@ -531,6 +595,7 @@ export function App() {
     }
     const unlocked = (await chimeRef.current?.unlock()) ?? false;
     setAudioUnlocked(unlocked);
+    await syncServerTime();
 
     const { ok, status, body } = await postJson<{
       ok?: boolean;
@@ -544,12 +609,25 @@ export function App() {
       durationSec,
     });
     if (ok && typeof body.serverStartedAtMs === "number" && typeof body.deadlineAtMs === "number") {
-      setOccurrenceVersion(body.occurrenceVersion ?? 2);
+      const nextVer = body.occurrenceVersion ?? 2;
+      setOccurrenceVersion(nextVer);
       setServerStartedAtMs(body.serverStartedAtMs);
       setDeadlineAtMs(body.deadlineAtMs);
       setFiredCues({ cue50Handled: false, cue75Handled: false });
       setTickNowMs(Date.now());
-      setStatusMessage(`Started ${occurrenceId} (v${body.occurrenceVersion ?? 2}).`);
+      try {
+        await draftStoreRef.current?.saveDraft({
+          occurrenceId,
+          beforeObjectIds: beforeUploads.map((item) => item.objectId),
+          afterObjectIds: afterUploads.map((item) => item.objectId),
+          occurrenceVersion: nextVer,
+          durationSec,
+          updatedAtMs: Date.now(),
+        });
+      } catch {
+        recordEvent("DRAFT_SAVE_SKIPPED", "IDB_ERROR", { occurrenceId });
+      }
+      setStatusMessage(`Started ${occurrenceId} (v${nextVer}).`);
     } else {
       setStatusMessage(`Start failed (${status}: ${body.error ?? "ERROR"}).`);
     }
@@ -579,6 +657,18 @@ export function App() {
     });
     if (ok && body.occurrenceVersion) {
       setOccurrenceVersion(body.occurrenceVersion);
+      try {
+        await draftStoreRef.current?.saveDraft({
+          occurrenceId,
+          beforeObjectIds: beforeUploads.map((item) => item.objectId),
+          afterObjectIds: afterUploads.map((item) => item.objectId),
+          occurrenceVersion: body.occurrenceVersion,
+          durationSec,
+          updatedAtMs: Date.now(),
+        });
+      } catch {
+        recordEvent("DRAFT_SAVE_SKIPPED", "IDB_ERROR", { occurrenceId });
+      }
       setStatusMessage(`Submitted -> ${body.handlingState} (v${body.occurrenceVersion}).`);
     } else {
       setStatusMessage(`Submit failed (${status}: ${body.error ?? "ERROR"}).`);
@@ -590,22 +680,30 @@ export function App() {
   }
 
   async function handleFinalize() {
+    const payload: Record<string, unknown> = {
+      occurrenceId,
+      outcome: "APPROVED_FULL",
+      participation: "NEUTRAL",
+      retentionOverrideSec,
+      idempotencyKey: `ui-${occurrenceId}-v${occurrenceVersion ?? "latest"}`,
+    };
+    if (occurrenceVersion !== null) {
+      payload.expectedVersion = occurrenceVersion;
+    }
     const { ok, status, body } = await postJson<{
       ok?: boolean;
       code?: string;
       awardFormatted?: string;
       photoDueAtMs?: number;
       error?: string;
-    }>("/api/s1/tasks/finalize", {
-      occurrenceId,
-      expectedVersion: occurrenceVersion,
-      outcome: "APPROVED_FULL",
-      participation: "NEUTRAL",
-      retentionOverrideSec,
-      idempotencyKey: `ui-${occurrenceId}-v${occurrenceVersion}`,
-    });
+    }>("/api/s1/tasks/finalize", payload);
     if (ok) {
-      await draftStoreRef.current?.clearDraft(occurrenceId);
+      try {
+        await draftStoreRef.current?.clearDraft(occurrenceId);
+      } catch {
+        recordEvent("DRAFT_CLEAR_SKIPPED", "IDB_ERROR", { occurrenceId });
+      }
+      resetOccurrenceState();
       setStatusMessage(`Finalized (${body.code}): award ${body.awardFormatted ?? "?"}.`);
     } else {
       setStatusMessage(`Finalize failed (${status}: ${body.error ?? "ERROR"}).`);
@@ -770,7 +868,7 @@ export function App() {
             value={selectedChildId}
             onChange={(e) => setSelectedChildId(e.target.value)}
           >
-            {CHILD_OPTIONS.map((c) => (
+            {S1_SYNTHETIC_CHILD_OPTIONS.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.label}
               </option>
@@ -809,7 +907,7 @@ export function App() {
           aria-label="Occurrence ID"
           style={inputStyle}
           value={occurrenceId}
-          onChange={(e) => setOccurrenceId(e.target.value)}
+          onChange={(e) => handleOccurrenceIdChange(e.target.value)}
         />
         <div style={{ marginBottom: 8 }}>
           <label style={{ display: "block", fontSize: 13, marginBottom: 4 }}>
