@@ -65,8 +65,8 @@ def _create_mini_review_repo(tmp_path: Path) -> tuple[Path, str, str]:
     return repo, base_sha, cand_sha
 
 
-def test_houseworks_model_policy_primary_opus_and_carbon_fallback() -> None:
-    """Verify model-policy.json sets AGY claude-opus-5-5-high primary and gemini-4-carbon-high fallback."""
+def test_houseworks_model_policy_primary_opus_and_neon_fallback() -> None:
+    """Verify model-policy.json sets AGY claude-opus-5-5-high primary and gemini-4-neon-medium fallback."""
     repo_root = Path(__file__).resolve().parents[2]
     policy, excluded, err = load_model_policy(repo_root, require_exists=True)
     assert err is None
@@ -77,9 +77,11 @@ def test_houseworks_model_policy_primary_opus_and_carbon_fallback() -> None:
 
     routes, routes_err = codex_room_review.extract_qualified_routes(policy, excluded)
     assert routes_err is None
-    assert routes == ["gemini-4-carbon-high"]
+    assert routes == ["gemini-4-neon-medium"]
     assert codex_room_review.resolve_quota_pool("claude-opus-5-5-high", policy) == "anthropic_agy"
-    assert codex_room_review.resolve_quota_pool("gemini-4-carbon-high", policy) == "gemini_agy"
+    assert codex_room_review.resolve_quota_pool("gemini-4-neon-medium", policy) == "gemini_agy"
+    route_cfg = codex_room_review.resolve_route_execution_settings(policy, "agy", "gemini-4-neon-medium")
+    assert route_cfg["parallel_passes"] is False
 
 
 def test_extract_primary_reviewer_rejects_excluded_model() -> None:
@@ -201,12 +203,12 @@ def test_main_auto_runs_opus_primary_and_falls_back_only_on_quota(
     rc2, rep2, calls2 = _run_scenario("quota_fallback", "out_quota")
     assert rc2 == 0, rep2
     assert rep2["review_gate_status"] == "PASSED"
-    assert rep2["review_model"] == "gemini-4-carbon-high"
+    assert rep2["review_model"] == "gemini-4-neon-medium"
     assert rep2["fallback_used"] is True
     assert calls2[0][1] == "claude-opus-5-5-high"
-    assert any(m == "gemini-4-carbon-high" for _, m in calls2)
+    assert any(m == "gemini-4-neon-medium" for _, m in calls2)
 
-    # NC-7: AUTH_ERROR never falls back to gemini-4-carbon-high
+    # NC-7: AUTH_ERROR never falls back to gemini-4-neon-medium
     rc3, rep3, calls3 = _run_scenario("auth_error", "out_auth")
     assert rc3 == 2
     assert rep3["review_gate_status"] == "BLOCKED_AUTH"

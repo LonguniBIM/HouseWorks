@@ -39,6 +39,59 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REVIEW_SCRIPT = Path(__file__).resolve().with_name("codex_room_review.py")
 BLOCKING_SEVERITIES = frozenset({"critical", "high", "medium"})
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def _is_valid_contract_sha256(val: Any) -> bool:
+    """Return True iff val is an exact 64-char lowercase hex string without whitespace."""
+    return isinstance(val, str) and val == val.strip() and bool(_HEX_SHA256_RE.fullmatch(val))
+
+
+def _norm_posix(raw: str) -> str:
+    norm = str(raw or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _extract_wire_metadata(raw_path: Path) -> tuple[str | None, str | None]:
+    """Extract (wire_model, conversation_id) from a pass raw JSONL file."""
+    if not raw_path.is_file():
+        return None, None
+    wire_model: str | None = None
+    conv_id: str | None = None
+    for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else None
+        res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else None
+        if wire_model is None:
+            for cand in (
+                init_obj.get("model") if init_obj else None,
+                ev.get("model"),
+                res_obj.get("model") if res_obj else None,
+            ):
+                if isinstance(cand, str) and cand.strip():
+                    wire_model = cand.strip()
+                    break
+        for cand in (
+            ev.get("conversation_id"),
+            init_obj.get("conversation_id") if init_obj else None,
+            res_obj.get("conversation_id") if res_obj else None,
+            ev.get("thread_id"),
+            ev.get("session_id"),
+        ):
+            if isinstance(cand, str) and cand.strip():
+                conv_id = cand.strip()
+                break
+    return wire_model, conv_id
 
 
 @dataclass(frozen=True)
@@ -298,6 +351,8 @@ def _evaluate_case(
     report: dict[str, Any] = {}
     p1_wire_model: str | None = None
     p2_wire_model: str | None = None
+    p1_conv_id: str | None = None
+    p2_conv_id: str | None = None
     p1_blocking = 0
     p2_blocking = 0
 
@@ -355,9 +410,19 @@ def _evaluate_case(
         frozen_sha = report.get("frozen_tree_sha256")
         if not isinstance(frozen_sha, str) or not frozen_sha.strip():
             failure_reasons.append("Missing non-empty frozen_tree_sha256")
+        contract_sha = report.get("execution_contract_sha256")
+        if contract_sha is not None and not _is_valid_contract_sha256(contract_sha):
+            failure_reasons.append(
+                "Invalid execution_contract_sha256 (expected exact 64-char lowercase hex): "
+                f"{contract_sha!r}"
+            )
 
-        p1_wire_model = _extract_wire_init_model(case_out / "pass1.raw.jsonl")
-        p2_wire_model = _extract_wire_init_model(case_out / "pass2.raw.jsonl")
+        p1_wire_model, p1_conv_id = _extract_wire_metadata(case_out / "pass1.raw.jsonl")
+        p2_wire_model, p2_conv_id = _extract_wire_metadata(case_out / "pass2.raw.jsonl")
+        if p1_wire_model is None:
+            p1_wire_model = _extract_wire_init_model(case_out / "pass1.raw.jsonl")
+        if p2_wire_model is None:
+            p2_wire_model = _extract_wire_init_model(case_out / "pass2.raw.jsonl")
         if p1_wire_model != candidate_model:
             failure_reasons.append(
                 f"pass1 wire init.model mismatch: {p1_wire_model!r} != {candidate_model!r}"
@@ -365,6 +430,10 @@ def _evaluate_case(
         if p2_wire_model != candidate_model:
             failure_reasons.append(
                 f"pass2 wire init.model mismatch: {p2_wire_model!r} != {candidate_model!r}"
+            )
+        if p1_conv_id and p2_conv_id and p1_conv_id == p2_conv_id:
+            failure_reasons.append(
+                f"Pass 1 and Pass 2 reused the same conversation_id ({p1_conv_id!r}); independent contexts violated"
             )
 
         gate_status = report.get("review_gate_status")
@@ -408,8 +477,11 @@ def _evaluate_case(
         "passes_completed": report.get("passes_completed"),
         "independent_contexts": report.get("independent_contexts"),
         "frozen_tree_sha256": report.get("frozen_tree_sha256"),
+        "execution_contract_sha256": report.get("execution_contract_sha256"),
         "pass1_wire_model": p1_wire_model,
         "pass2_wire_model": p2_wire_model,
+        "pass1_conversation_id": p1_conv_id,
+        "pass2_conversation_id": p2_conv_id,
         "pass1_blocking_count": p1_blocking,
         "pass2_blocking_count": p2_blocking,
         "errors": report.get("errors", []),

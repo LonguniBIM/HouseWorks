@@ -1,4 +1,4 @@
-"""Tests for task_runner.py ledger pricing and primary Opus / fallback Carbon AGY billing."""
+"""Tests for task_runner.py ledger pricing and primary Opus / fallback Neon AGY billing."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from harness.scripts import task_runner
 
 
 def test_task_runner_pricing_and_primary_fallback_agy_billing(tmp_path: Path) -> None:
-    """Primary untagged AGY logs bill to claude-opus-5-5-high; fallback logs bill to gemini-4-carbon-high."""
+    """Primary untagged AGY logs bill to claude-opus-5-5-high; fallback logs bill to gemini-4-neon-medium."""
     repo_root = tmp_path / "repo"
     (repo_root / "harness").mkdir(parents=True)
     (repo_root / "harness" / "model-policy.json").write_text(
@@ -35,7 +35,7 @@ def test_task_runner_pricing_and_primary_fallback_agy_billing(tmp_path: Path) ->
         json.dumps(
             {
                 "conversation_id": "conv-p2",
-                "model": "gemini-4-carbon-high",
+                "model": "gemini-4-neon-medium",
                 "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 200},
             }
         )
@@ -63,5 +63,5 @@ def test_task_runner_pricing_and_primary_fallback_agy_billing(tmp_path: Path) ->
     assert isinstance(by_conv, dict)
     models_used = {entry["model"] for entry in by_conv.values()}
     assert "claude-opus-5-5-high" in models_used
-    assert "gemini-4-carbon-high" in models_used
+    assert "gemini-4-neon-medium" in models_used
     assert float(ledger["spent_api_equiv_usd"]) > 0.0

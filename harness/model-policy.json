@@ -1,6 +1,6 @@
 {
-  "schema_version": "2.0.0",
-  "effective_date": "2026-11-30",
+  "schema_version": "3.0.0",
+  "effective_date": "2026-12-13",
   "project_slug": "houseworks",
   "excluded_model_prefixes": [
     "gemini-3.8-flash",
@@ -25,10 +25,12 @@
       "qualification_status": "configured"
     },
     "app_coordinator": {
+      "required": false,
+      "deprecated": true,
       "selected_mode": "Orchestrator",
       "planner_label": "Gemini 4 Neon Medium",
       "internal_executor_label": "Gemini 4 Hydrogen High",
-      "qualification_status": "configured",
+      "qualification_status": "deprecated_optional",
       "forbid_internal_executor_product_writes": true
     },
     "peer_default": {
@@ -45,28 +47,76 @@
       "qualification_status": "constrained_candidate",
       "require_pure_domain_classification": true
     },
+    "peer_escalation": {
+      "enable_escalated_peer": true,
+      "escalation_only_peer_models": [
+        "gemini-4-neon-medium"
+      ],
+      "qualification_status": "option1_bounded_grant_active"
+    },
     "independent_reviewer_primary": {
       "backend": "agy",
       "selected_model": "claude-opus-5-5-high",
       "selected_effort": "high",
+      "parallel_passes": false,
+      "launch_stagger_sec": 0.0,
+      "quota_pool": "anthropic_agy",
       "qualification_status": "configured_owner_selected",
       "fallback_on_quota_exhausted": true
     },
     "independent_reviewer_fallbacks": {
       "qualified_routes": [
-        "gemini-4-carbon-high"
+        "gemini-4-neon-medium"
       ],
       "unqualified_candidates_requiring_canary": [
+        "claude-opus-5-5-medium",
         "gemini-4-neon-high",
         "claude-sonnet-5-5-high"
       ],
+      "removed_routes": [
+        "gemini-4-carbon-high"
+      ],
+      "route_settings": {
+        "gemini-4-neon-medium": {
+          "parallel_passes": false,
+          "launch_stagger_sec": 0.0,
+          "quota_pool": "gemini_agy",
+          "max_transient_retries": 1
+        }
+      },
       "quota_pools": {
         "claude-opus-5-5-high": "anthropic_agy",
         "claude-opus-5-5-medium": "anthropic_agy",
         "claude-sonnet-5-5-high": "anthropic_agy",
-        "gemini-4-carbon-high": "gemini_agy",
+        "gemini-4-neon-medium": "gemini_agy",
         "gemini-4-neon-high": "gemini_agy",
-        "gpt-6.1-sol": "openai_codex"
+        "gpt-6.1-sol": "openai_codex",
+        "gpt-6.2-sol": "openai_codex"
+      }
+    },
+    "semantic_gate": {
+      "mode": "advisory_with_fallback",
+      "outbound_data_policy": "redacted_packet_allowed",
+      "model": "gemini-decision-1",
+      "criteria_version": "1.0.0",
+      "thresholds_version": "1.0.0-hypothesis",
+      "deployment_binding_id": "houseworks-paid-prepay-v1",
+      "synthetic_manifest_path": "harness/tests/fixtures/synthetic_smoke_manifest.json",
+      "synthetic_manifest_sha256": "ee9166e558d0e0dfb9104615c267c1dbd0a1b392bca616ea8a5057364c98c426",
+      "provider_wall_deadline_sec": 8.0,
+      "teardown_margin_sec": 2.0,
+      "half_open_lease_sec": 15.0,
+      "cooldown_sec_402": 600.0,
+      "cooldown_sec_429": 600.0,
+      "cooldown_sec_5xx": 120.0,
+      "thresholds": {
+        "max_security_privacy_risk_prob": 0.2,
+        "min_escalate_choice_confidence": 0.5,
+        "replan_complexity_threshold": 2.5,
+        "ambiguous_confidence_floor": 0.75,
+        "min_confidence_for_low_peer": 0.85,
+        "max_complexity_for_low_peer": 1.0,
+        "max_semantic_risk_for_low_peer": 0.3
       }
     }
   },
@@ -87,8 +137,8 @@
     "deadlines_sec": {
       "brief_generation": 300,
       "peer_round": 600,
-      "verifier_step": 180,
-      "verifier_total": 420,
+      "verifier_step": 360,
+      "verifier_total": 600,
       "reviewer_pass_total": 900,
       "reviewer_pass_idle": 270,
       "reviewer_agy_pass_idle": 630,

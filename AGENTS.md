@@ -24,10 +24,11 @@
 ## 3. Model Routing & S-L-P + Codex Room Topology
 
 Machine authority lives in [harness/model-policy.json](harness/model-policy.json):
-- **Strategist (Planner)**: `claude-opus-5-5-high` (fallback `gemini-4-carbon-high`)
+- **Strategist (Planner)**: `claude-opus-5-5-high` (fallback `gemini-4-neon-medium`)
 - **Lead Orchestrator (S-L-P Control Plane)**: `gemini-4-neon-medium` (fallback `claude-sonnet-5-5-high`)
-- **Peer Implementers (Worktree-Isolated `G1`)**: `gemini-4-hydrogen-high` / `gemini-4-hydrogen-low` via `harness/scripts/task_runner.py`
-- **Independent Reviewer (`G4` Codex Room)**: **Primary** Antigravity CLI (`agy --mode plan --sandbox`) running **`claude-opus-5-5-high`** (`anthropic_agy` pool). Falls back to **`gemini-4-carbon-high`** (`gemini_agy` pool) **only** on confirmed quota exhaustion (`CONFIRMED_QUOTA_EXHAUSTED`), never on code findings, auth errors, or schema failures.
+- **Peer Implementers (Worktree-Isolated `G1`)**: `gemini-4-hydrogen-high` / `gemini-4-hydrogen-low` via `harness/scripts/task_runner.py` (bounded Option 1 HMAC escalation grant to `gemini-4-neon-medium` only after `failed_candidates >= 2`)
+- **Independent Reviewer (`G4` Codex Room)**: **Primary** Antigravity CLI (`agy --mode plan --sandbox`) running **`claude-opus-5-5-high`** (`anthropic_agy` pool). Falls back to **`gemini-4-neon-medium`** (`gemini_agy` pool, sequential `parallel_passes: false`, matching `topstep-chart-app` `v3.0.0`) **only** on confirmed quota exhaustion (`CONFIRMED_QUOTA_EXHAUSTED`), never on code findings, auth errors, or schema failures.
+- **Advisory Semantic Observers (`G0.5b` / `G4.5`, Optional Phase 1)**: Detached `PostToolUse` observers (`semantic_gate.py` on `swarm`, `semantic_gate_g4.py` on `run_command`) active in `advisory_with_fallback` (`redacted_packet_allowed` / `redacted_g4_allowed`) mode with zero gating authority over `G0.5`/`G3`/`G4`/`G5` (instant kill switch: `HOUSEWORKS_SEMANTIC_GATE_DISABLE=1`).
 - **Excluded / Forbidden Models (`MOD-001`)**: `gemini-3.8-flash*`, `gemini-4-argon*`, `gemini-pro-orchestrator-argon*`, `gemini-3.7-flash*`, `gemini-2.5-pro*`, plus legacy `peer-coder` / `flash` subagents are strictly forbidden and discontinued.
 
 ## 4. Reference Map

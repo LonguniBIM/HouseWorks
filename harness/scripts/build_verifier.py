@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -23,22 +24,26 @@ from typing import Any
 
 try:
     from harness.scripts.schema_utils import (
+        changed_files_for_commit,
         cleanup_readonly_tree,
         close_job_handle,
         is_strict_bool,
         is_strict_int,
         materialize_frozen_tree,
+        needs_full_harness_suite,
         run_managed_cmd,
         spawn_managed_process,
         terminate_process_tree,
     )
 except ImportError:
     from schema_utils import (
+        changed_files_for_commit,
         cleanup_readonly_tree,
         close_job_handle,
         is_strict_bool,
         is_strict_int,
         materialize_frozen_tree,
+        needs_full_harness_suite,
         run_managed_cmd,
         spawn_managed_process,
         terminate_process_tree,
@@ -47,6 +52,61 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed")
 PYTEST_ZERO_RE = re.compile(r"(?:collected\s+0\s+items|no\s+tests\s+ran)", re.IGNORECASE)
+DEFAULT_STEP_TIMEOUT_SEC = 360.0
+DEFAULT_TOTAL_TIMEOUT_SEC = 600.0
+FULL_HARNESS_SUITE: list[str] = ["harness/tests"]
+FULL_HARNESS_WORKERS = 8
+
+CORE_HARNESS_GUARD_TESTS: tuple[str, ...] = (
+    "harness/tests/test_arch_check.py",
+    "harness/tests/test_brief_gate.py",
+    "harness/tests/test_safety_hook.py",
+    "harness/tests/test_schema_utils.py",
+)
+
+
+def _select_harness_pytest_targets(
+    target_root: Path,
+    changed_files: list[str] | None,
+    *,
+    force_full: bool = False,
+) -> list[str]:
+    """Run full harness/tests when harness/.agents changed, else core guard suite."""
+    if force_full or needs_full_harness_suite(changed_files):
+        return list(FULL_HARNESS_SUITE)
+    if not all((target_root / rel).is_file() for rel in CORE_HARNESS_GUARD_TESTS):
+        return list(FULL_HARNESS_SUITE)
+    return list(CORE_HARNESS_GUARD_TESTS)
+
+
+def _xdist_available(
+    pytest_cmd: list[str] | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """Return True when ``pytest-xdist`` is available for the interpreter running ``pytest_cmd``."""
+    if not pytest_cmd:
+        return importlib.util.find_spec("xdist") is not None
+    try:
+        if pytest_cmd[0] == sys.executable or Path(pytest_cmd[0]).resolve() == Path(sys.executable).resolve():
+            return importlib.util.find_spec("xdist") is not None
+    except OSError:
+        pass
+    try:
+        if len(pytest_cmd) >= 3 and pytest_cmd[1] == "-m":
+            probe_cmd = [
+                pytest_cmd[0],
+                "-c",
+                "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('xdist') is not None else 1)",
+            ]
+            proc = run_managed_cmd(probe_cmd, env=env, timeout_sec=15.0)
+            return proc.returncode == 0
+        proc = run_managed_cmd([*pytest_cmd, "--help"], env=env, timeout_sec=15.0)
+        return proc.returncode == 0 and (
+            "--numprocesses" in proc.stdout or "-n numprocesses" in proc.stdout
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
 
 
 def _validate_vitest_report(report_path: Path) -> tuple[bool, str, dict[str, int] | None]:
@@ -181,6 +241,8 @@ def _sha256_text(text: str) -> str:
 
 
 def _resolve_tool(name: str, python_module: str | None = None) -> list[str]:
+    if python_module and importlib.util.find_spec(python_module) is not None:
+        return [sys.executable, "-m", python_module]
     for candidate in (f"{name}.cmd", f"{name}.exe", name):
         found = shutil.which(candidate)
         if found:
@@ -511,10 +573,11 @@ def run_verifier(
     phase: int = 0,
     strict_clean: bool = False,
     *,
-    step_timeout_sec: float = 180.0,
-    total_timeout_sec: float = 420.0,
+    step_timeout_sec: float = DEFAULT_STEP_TIMEOUT_SEC,
+    total_timeout_sec: float = DEFAULT_TOTAL_TIMEOUT_SEC,
     commit_sha: str | None = None,
     frozen_dir: Path | None = None,
+    full_harness_tests: bool = False,
 ) -> dict[str, Any]:
     """Execute all deterministic verification gates on ``root`` or frozen ``commit_sha``."""
     root = root.resolve()
@@ -665,17 +728,63 @@ def run_verifier(
         )
 
         pytest_cmd = _resolve_tool("pytest", python_module="pytest")
-        steps.append(
-            _run_step(
-                "harness_pytest",
-                [*pytest_cmd, "harness/tests", "-q"],
-                cwd=target_root,
-                check_pytest=True,
-                step_timeout_sec=step_timeout_sec,
-                deadline=deadline,
-                env=isolated_env,
-            )
+        changed_files = changed_files_for_commit(root, resolved_sha) if commit_sha else None
+        harness_pytest_targets = _select_harness_pytest_targets(
+            target_root,
+            changed_files,
+            force_full=full_harness_tests,
         )
+        full_suite = harness_pytest_targets == FULL_HARNESS_SUITE
+        if full_suite and not _xdist_available(pytest_cmd, env=isolated_env):
+            steps.append(
+                {
+                    "name": "harness_pytest",
+                    "command": [
+                        *pytest_cmd,
+                        *harness_pytest_targets,
+                        "-n",
+                        str(FULL_HARNESS_WORKERS),
+                        "-q",
+                    ],
+                    "cwd": str(target_root),
+                    "status": "BLOCKED",
+                    "exit_code": 2,
+                    "duration_ms": 0,
+                    "stdout_sha256": _sha256_text(""),
+                    "stderr_sha256": _sha256_text(""),
+                    "summary": (
+                        "pytest-xdist is required to run the full harness/tests suite in parallel. "
+                        "Install it with: python -m pip install -r harness/requirements-verifier.txt"
+                    ),
+                }
+            )
+        else:
+            basetemp = Path(tempfile.mkdtemp(prefix="bv-"))
+            try:
+                pytest_args = (
+                    [*pytest_cmd, *harness_pytest_targets, "-n", str(FULL_HARNESS_WORKERS), "-q", "--basetemp", str(basetemp)]
+                    if full_suite
+                    else [*pytest_cmd, *harness_pytest_targets, "-q", "--basetemp", str(basetemp)]
+                )
+                steps.append(
+                    _run_step(
+                        "harness_pytest",
+                        pytest_args,
+                        cwd=target_root,
+                        check_pytest=True,
+                        step_timeout_sec=step_timeout_sec,
+                        deadline=deadline,
+                        env=isolated_env,
+                    )
+                )
+            finally:
+                try:
+                    cleanup_readonly_tree(basetemp)
+                except OSError as exc:
+                    print(
+                        f"[build_verifier] WARNING: failed to cleanup basetemp '{basetemp}': {exc}",
+                        file=sys.stderr,
+                    )
 
         app_suite_ran = False
         backend_dir = target_root / "backend"
@@ -812,14 +921,98 @@ def run_verifier(
     return report
 
 
+def _sync_g3_ledger_if_applicable(
+    *,
+    report: dict[str, Any],
+    out_path: Path,
+    repo_root: Path,
+) -> Path | None:
+    """Auto-sync ``harness/runs/<root_task_id>/ledger.json`` to ``REVIEW_FROZEN_G4`` on VERIFIED G3."""
+    if report.get("status") != "VERIFIED":
+        return None
+    git_sha = str(report.get("git_sha") or "").strip()
+    if not git_sha:
+        return None
+
+    resolved_root = repo_root.resolve()
+    run_dir = out_path.resolve().parent
+    runs_root = (resolved_root / "harness" / "runs").resolve()
+    try:
+        run_dir.relative_to(runs_root)
+    except ValueError:
+        return None
+
+    if not (run_dir / "packet.md").is_file() and not list(run_dir.glob("packet*.md")):
+        return None
+
+    readiness_candidates: list[Path] = []
+    if (run_dir / "readiness.json").is_file():
+        readiness_candidates.append(run_dir / "readiness.json")
+    for cand in sorted(run_dir.glob("readiness*.json"), reverse=True):
+        if cand not in readiness_candidates:
+            readiness_candidates.append(cand)
+
+    readiness_data: dict[str, Any] | None = None
+    for cand in readiness_candidates:
+        try:
+            parsed = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("status") in {"VALID", "READY"}:
+            readiness_data = parsed
+            break
+    if readiness_data is None:
+        return None
+
+    root_task_id = str(readiness_data.get("root_task_id") or readiness_data.get("task_id") or "").strip()
+    task_id = str(readiness_data.get("task_id") or root_task_id).strip()
+    packet_version = int(readiness_data.get("packet_version") or 1)
+    base_sha = str(readiness_data.get("base_sha") or "").strip()
+    budget_usd = float(readiness_data.get("budget_usd") or 6.0)
+    if not root_task_id:
+        return None
+
+    import importlib
+
+    try:
+        _task_runner = importlib.import_module("harness.scripts.task_runner")
+    except ImportError:
+        _task_runner = importlib.import_module("task_runner")
+
+    return _task_runner.sync_ledger_for_verified_g3(
+        root_task_id=root_task_id,
+        task_id=task_id,
+        packet_version=packet_version,
+        base_sha=base_sha,
+        candidate_sha=git_sha,
+        budget_usd=budget_usd,
+        repo_root=resolved_root,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Execute build-verifier checks for houseworks.")
     parser.add_argument("--root", type=Path, default=REPO_ROOT)
     parser.add_argument("--phase", type=int, default=0, choices=range(0, 9))
     parser.add_argument("--strict-clean", action="store_true")
     parser.add_argument("--commit", type=str, default=None, help="Verify an immutable commit archive instead of worktree.")
-    parser.add_argument("--step-timeout", type=float, default=180.0, help="Per-step timeout in seconds. Default: 180.")
-    parser.add_argument("--total-timeout", type=float, default=420.0, help="Total verifier timeout in seconds. Default: 420.")
+    parser.add_argument(
+        "--step-timeout",
+        type=float,
+        default=DEFAULT_STEP_TIMEOUT_SEC,
+        help=f"Per-step timeout in seconds. Default: {int(DEFAULT_STEP_TIMEOUT_SEC)}.",
+    )
+    parser.add_argument(
+        "--total-timeout",
+        type=float,
+        default=DEFAULT_TOTAL_TIMEOUT_SEC,
+        help=f"Total verifier timeout in seconds. Default: {int(DEFAULT_TOTAL_TIMEOUT_SEC)}.",
+    )
+    parser.add_argument(
+        "--full-harness-tests",
+        action="store_true",
+        help="Force running the full harness/tests suite even when the commit only touches product files.",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Optional JSON output file.")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout.")
     return parser
@@ -836,10 +1029,23 @@ def main(argv: list[str] | None = None) -> int:
         total_timeout_sec=args.total_timeout,
         commit_sha=args.commit,
         frozen_dir=frozen_dir,
+        full_harness_tests=args.full_harness_tests,
     )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if report["status"] == "VERIFIED":
+            try:
+                _sync_g3_ledger_if_applicable(
+                    report=report,
+                    out_path=args.out,
+                    repo_root=args.root,
+                )
+            except Exception as exc:
+                print(
+                    f"[build_verifier] WARNING: failed to sync G3 ledger.json: {exc}",
+                    file=sys.stderr,
+                )
 
     if args.json:
         print(json.dumps(report, indent=2))

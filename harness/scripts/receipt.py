@@ -27,7 +27,7 @@ try:
     from harness.scripts.codex_room_review import (
         HEX_SHA40_RE,
         _extract_packet_prior_g4_shas,
-        _is_critical_prop_firm_or_secret_finding,
+        _is_critical_security_or_secret_finding,
     )
     from harness.scripts.codex_room_sync import is_excluded_model, load_model_policy
     from harness.scripts.red_proof_verifier import (
@@ -48,7 +48,7 @@ except ImportError:
     from codex_room_review import (
         HEX_SHA40_RE,
         _extract_packet_prior_g4_shas,
-        _is_critical_prop_firm_or_secret_finding,
+        _is_critical_security_or_secret_finding,
     )
     from codex_room_sync import is_excluded_model, load_model_policy
     from red_proof_verifier import (
@@ -278,7 +278,7 @@ def _is_blocking_finding(finding: dict[str, Any]) -> bool:
         if (
             finding.get("blocking") is False
             and isinstance(finding.get("reproduction"), dict)
-            and not _is_critical_prop_firm_or_secret_finding(finding)
+            and not _is_critical_security_or_secret_finding(finding)
         ):
             return False
         return True
@@ -654,7 +654,7 @@ def _evaluate_review_gate(
                     ],
                     {"passes_completed": passes, "revision_sha": rev_sha},
                 )
-            if _is_critical_prop_firm_or_secret_finding(finding):
+            if _is_critical_security_or_secret_finding(finding):
                 return (
                     "BLOCKED",
                     [

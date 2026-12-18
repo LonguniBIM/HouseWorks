@@ -7,7 +7,7 @@ Runs two isolated read-only review passes on an immutable commit SHA:
 Prioritizes the configured `roles.independent_reviewer_primary` backend
 (default: Antigravity CLI `agy --mode plan --sandbox --model claude-opus-5-5-high`),
 with quota-exhaustion-only fallback to `roles.independent_reviewer_fallbacks.qualified_routes`
-(default: `gemini-4-carbon-high`) under `--backend auto`.
+(default: `gemini-4-neon-medium`) under `--backend auto`.
 
 Enforces test-required.md §7: no stale-SHA approval, no majority-vote
 dismissal (any blocking finding from either pass keeps status OPEN).
@@ -93,7 +93,7 @@ PROMPTS_DIR = CODEX_ROOM_DIR / "prompts"
 
 DEFAULT_PRIMARY_BACKEND = "agy"
 DEFAULT_PRIMARY_REVIEW_MODEL = "claude-opus-5-5-high"
-DEFAULT_AGY_FALLBACK_MODEL = "gemini-4-carbon-high"
+DEFAULT_AGY_FALLBACK_MODEL = "gemini-4-neon-medium"
 AGY_INLINE_PROMPT_CHAR_LIMIT = 16000
 DEFAULT_PASS_TIMEOUT_SEC = 1800.0
 DEFAULT_CODEX_IDLE_TIMEOUT_SEC = 270.0
@@ -205,7 +205,7 @@ PRIOR_G4_ROUND_EVENTS = frozenset(
 )
 NON_COMPLETED_G4_EVENTS = frozenset({"G4_INVOCATION_RESERVED"})
 NEARBY_LINE_TOLERANCE = 3
-SEC001_PROP_FIRM_RE = re.compile(
+SEC001_SECURITY_BOUNDARY_RE = re.compile(
     r"(?:\bsec-?001\b|\bservice[-_\s]?role[-_\s]?key\b|\bapp[-_\s]?session[-_\s]?secret\b|"
     r"\bchild[-_\s]?pin[-_\s]?pepper\b|\bsupabase[-_\s]?service[-_\s]?role\b|"
     r"\bdirect[-_\s]?browser[-_\s]?supabase\b|\brate[-_\s]?limit\b)",
@@ -697,6 +697,123 @@ def _detect_codex_quota_error(
         if classification.category == OUTCOME_CONFIRMED_QUOTA:
             return classification.reason
     return None
+
+
+def resolve_route_execution_settings(
+    policy: dict[str, Any] | None,
+    backend: str,
+    model: str,
+) -> dict[str, Any]:
+    """Return parallel_passes, launch_stagger_sec, and max_transient_retries for a route."""
+    default_parallel = backend == "codex"
+    settings: dict[str, Any] = {
+        "parallel_passes": default_parallel,
+        "launch_stagger_sec": 0.0,
+        "max_transient_retries": 1,
+    }
+    if not isinstance(policy, dict):
+        return settings
+    roles = policy.get("roles")
+    if not isinstance(roles, dict):
+        return settings
+    primary = roles.get("independent_reviewer_primary")
+    if (
+        isinstance(primary, dict)
+        and str(primary.get("selected_model") or "").strip() == model
+    ):
+        if isinstance(primary.get("parallel_passes"), bool):
+            settings["parallel_passes"] = primary["parallel_passes"]
+        if isinstance(primary.get("launch_stagger_sec"), (int, float)) and not isinstance(
+            primary.get("launch_stagger_sec"), bool
+        ):
+            settings["launch_stagger_sec"] = float(primary["launch_stagger_sec"])
+    fb = roles.get("independent_reviewer_fallbacks")
+    if isinstance(fb, dict):
+        route_map = fb.get("route_settings")
+        if isinstance(route_map, dict) and isinstance(route_map.get(model), dict):
+            rcfg = route_map[model]
+            if isinstance(rcfg.get("parallel_passes"), bool):
+                settings["parallel_passes"] = rcfg["parallel_passes"]
+            if isinstance(rcfg.get("launch_stagger_sec"), (int, float)) and not isinstance(
+                rcfg.get("launch_stagger_sec"), bool
+            ):
+                settings["launch_stagger_sec"] = float(rcfg["launch_stagger_sec"])
+            if isinstance(rcfg.get("max_transient_retries"), int) and not isinstance(
+                rcfg.get("max_transient_retries"), bool
+            ):
+                settings["max_transient_retries"] = max(0, rcfg["max_transient_retries"])
+    return settings
+
+
+def compute_execution_contract_sha256(
+    backend: str,
+    model: str | None,
+    parallel_passes: bool,
+    launch_stagger_sec: float,
+    quota_pool: str,
+    max_transient_retries: int,
+    review_script_sha256: str,
+    sync_script_sha256: str,
+    pass1_prompt_sha256: str,
+    pass2_prompt_sha256: str,
+    schema_sha256: str,
+) -> str:
+    """Return SHA-256 hex digest of canonical JSON describing the review execution contract."""
+    contract = {
+        "backend": backend,
+        "model": model,
+        "parallel_passes": bool(parallel_passes),
+        "launch_stagger_sec": float(launch_stagger_sec),
+        "quota_pool": quota_pool,
+        "max_transient_retries": int(max_transient_retries),
+        "review_script_sha256": review_script_sha256,
+        "sync_script_sha256": sync_script_sha256,
+        "pass1_prompt_sha256": pass1_prompt_sha256,
+        "pass2_prompt_sha256": pass2_prompt_sha256,
+        "schema_sha256": schema_sha256,
+    }
+    canonical = json.dumps(contract, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _extract_pass_raw_metadata(raw_path: Path) -> tuple[str | None, str | None]:
+    """Extract (wire_model, conversation_id) observed in a pass raw JSONL file."""
+    if not raw_path.is_file():
+        return None, None
+    wire_model: str | None = None
+    conv_id: str | None = None
+    for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else None
+        res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else None
+        if wire_model is None:
+            for cand in (
+                init_obj.get("model") if init_obj else None,
+                ev.get("model"),
+                res_obj.get("model") if res_obj else None,
+            ):
+                if isinstance(cand, str) and cand.strip():
+                    wire_model = cand.strip()
+                    break
+        for cand in (
+            ev.get("conversation_id"),
+            init_obj.get("conversation_id") if init_obj else None,
+            res_obj.get("conversation_id") if res_obj else None,
+            ev.get("thread_id"),
+            ev.get("session_id"),
+        ):
+            if isinstance(cand, str) and cand.strip():
+                conv_id = cand.strip()
+                break
+    return wire_model, conv_id
 
 
 def resolve_quota_pool(model: str | None, policy: dict[str, Any] | None = None) -> str:
@@ -1407,8 +1524,8 @@ def _normalize_finding_path(raw: Any) -> str:
     return norm
 
 
-def _is_critical_prop_firm_or_secret_finding(finding: dict[str, Any]) -> bool:
-    """Return True iff finding is critical and matches SEC-001 (Prop Firm) or SEC-002 (Secret exposure)."""
+def _is_critical_security_or_secret_finding(finding: dict[str, Any]) -> bool:
+    """Return True iff finding is critical and matches SEC-001 (gateway/auth) or SEC-002 (secret/storage)."""
     if not isinstance(finding, dict):
         return False
     if str(finding.get("severity", "")).strip().lower() != "critical":
@@ -1427,7 +1544,7 @@ def _is_critical_prop_firm_or_secret_finding(finding: dict[str, Any]) -> bool:
         str(finding.get("verification_method", "")),
     ]
     combined = " ".join(p for p in parts if p)
-    if SEC001_PROP_FIRM_RE.search(combined):
+    if SEC001_SECURITY_BOUNDARY_RE.search(combined):
         return True
     if SEC002_CODE_RE.search(combined):
         return True
@@ -3429,7 +3546,7 @@ def consolidate_reviews(
                 for f in findings_list:
                     if f.get("status") != "OPEN" or f.get("blocking") is not True:
                         continue
-                    if _is_critical_prop_firm_or_secret_finding(f):
+                    if _is_critical_security_or_secret_finding(f):
                         continue
                     if _matches_prior_finding(f, prior_findings):
                         continue
@@ -5053,6 +5170,13 @@ def _extract_agy_cumulative_usage(
 ) -> tuple[str | None, str | None, int, int, int]:
     """Extract (conversation_id, model, input_tokens, cache_read, output_tokens) from AGY."""
     return task_runner.extract_agy_cumulative_usage(raw_path)
+
+
+def _extract_agy_cumulative_usage_v2(
+    raw_path: Path,
+) -> tuple[str | None, str | None, int, int, int, int, int | None]:
+    """Extract (conv_id, model, in, cache, out, think, total) from AGY."""
+    return task_runner.extract_agy_cumulative_usage_v2(raw_path)
 
 
 def _extract_raw_log_tag(raw_path: Path, pass_name: str) -> str:
@@ -6714,6 +6838,41 @@ def _execute_after_preflight(
         report["pass2_model"] = states["pass2"].model
         report["reused_passes"] = list(reused_passes)
         report["exhausted_quota_pools"] = list(exhausted_quota_pools)
+        active_route_cfg = resolve_route_execution_settings(
+            policy_data, active_backend, active_model or ""
+        )
+        _review_script_sha = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+        _sync_script_path = Path(__file__).resolve().with_name("codex_room_sync.py")
+        _sync_script_sha = (
+            hashlib.sha256(_sync_script_path.read_bytes()).hexdigest()
+            if _sync_script_path.is_file()
+            else ""
+        )
+        _p1_prompt_path = PROMPTS_DIR / "pass1-correctness.md"
+        _p2_prompt_path = PROMPTS_DIR / "pass2-security.md"
+        _p1_prompt_sha = (
+            hashlib.sha256(_p1_prompt_path.read_bytes()).hexdigest()
+            if _p1_prompt_path.is_file()
+            else ""
+        )
+        _p2_prompt_sha = (
+            hashlib.sha256(_p2_prompt_path.read_bytes()).hexdigest()
+            if _p2_prompt_path.is_file()
+            else ""
+        )
+        report["execution_contract_sha256"] = compute_execution_contract_sha256(
+            backend=active_backend,
+            model=active_model,
+            parallel_passes=bool(active_route_cfg.get("parallel_passes", False)),
+            launch_stagger_sec=float(active_route_cfg.get("launch_stagger_sec", 0.0)),
+            quota_pool=resolve_quota_pool(active_model, policy_data),
+            max_transient_retries=int(active_route_cfg.get("max_transient_retries", 1)),
+            review_script_sha256=_review_script_sha,
+            sync_script_sha256=_sync_script_sha,
+            pass1_prompt_sha256=_p1_prompt_sha,
+            pass2_prompt_sha256=_p2_prompt_sha,
+            schema_sha256=schema_sha256,
+        )
         if active_tracker_path is not None and active_tracker_path.is_file():
             try:
                 task_runner.load_g4_tracker(active_tracker_path)

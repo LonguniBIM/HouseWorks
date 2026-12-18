@@ -40,7 +40,7 @@
       "peer": "gemini-4-hydrogen-high",
       "reviewer_pass1": "claude-opus-5-5-high",
       "reviewer_pass2": "claude-opus-5-5-high",
-      "reviewer_fallback": "gemini-4-carbon-high"
+      "reviewer_fallback": "gemini-4-neon-medium"
     },
     "explicit_effort_preferences": {
       "coordinator": "fixed_in_slug",
@@ -61,7 +61,7 @@
       "Unattended 72-hour post-final-decision photo byte removal (ED-12)"
     ],
     "intentional_deviations": [
-      "Owner explicitly overrode Codex Room reviewer backend from OpenAI Codex CLI (gpt-6.1-sol) to Antigravity CLI (agy --sandbox --mode plan) with claude-opus-5-5-high primary and gemini-4-carbon-high quota-exhaustion fallback. Preserves zero-history read-only frozen-archive 2-pass isolation and cross-vendor quota pool separation (anthropic_agy vs gemini_agy)."
+      "Owner explicitly overrode Codex Room reviewer backend from OpenAI Codex CLI (gpt-6.2-sol) to Antigravity CLI (agy --sandbox --mode plan) with claude-opus-5-5-high primary and gemini-4-neon-medium (sequential, matching topstep-chart-app v3.0.0) quota-exhaustion fallback. Preserves zero-history read-only frozen-archive 2-pass isolation and cross-vendor quota pool separation (anthropic_agy vs gemini_agy)."
     ]
   },
   "provider_readiness_no_secrets": {
@@ -118,6 +118,6 @@
   },
   "unresolved_items": [
     "Real family setup data (child names, avatars, PINs, birth dates, participation dates, household IANA timezone, schedules, parent accounts) remains setup data for S1/S3/S8.",
-    "Run live 4-case reviewer_canary.py against claude-opus-5-5-high and gemini-4-carbon-high on HouseWorks canary cases when ready for live benchmark acceptance."
+    "Run live 4-case reviewer_canary.py against claude-opus-5-5-high and gemini-4-neon-medium on HouseWorks canary cases when ready for live benchmark acceptance."
   ]
 }

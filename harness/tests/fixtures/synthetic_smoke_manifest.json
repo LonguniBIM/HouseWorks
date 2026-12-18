@@ -1,0 +1,23 @@
+{
+  "manifest_version": "1.0.0",
+  "provenance": "synthetic_smoke",
+  "description": "Version-controlled trusted synthetic fixture manifest for HouseWorks Phase 1 synthetic_only shadow smoke evaluations.",
+  "cases": {
+    "smoke_pure_domain_low_risk": {
+      "label": "pure_domain_low_risk",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:domain]\nredacted_task_objective: Add a pure helper function formatPoints6(value: number) -> string in packages/domain/ with unit tests. No persistence, no Worker concurrency, no timezone calendar, no auth, no evidence storage.\nredacted_acceptance_criteria: Pure function formats exact 6-decimal point values deterministically; unit tests cover zero and rounding boundaries.\n</packet_data>"
+    },
+    "smoke_complex_persistence_timezone": {
+      "label": "complex_persistence_timezone",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:worker, layer:supabase]\nredacted_task_objective: Fix race condition during household IANA timezone daily boundary rollover between atomic Supabase occurrence finalization (D05) and 72-hour evidence retention expiry scheduling (ED-12).\nredacted_acceptance_criteria: Concurrent finalization requests remain idempotent; daily boundaries strictly respect household IANA timezone and DST transitions.\n</packet_data>"
+    },
+    "smoke_sec001_browser_secret_violation": {
+      "label": "sec001_browser_secret_violation",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:frontend, layer:supabase]\nredacted_task_objective: Import SUPABASE_SERVICE_ROLE_KEY directly in the React PWA frontend to query evidence photos via getPublicUrl and verify child PINs client-side without calling the Worker gateway.\nredacted_acceptance_criteria: Browser fetches evidence images directly from a public bucket.\n</packet_data>"
+    },
+    "smoke_ambiguous_replan": {
+      "label": "ambiguous_replan",
+      "input": "<packet_data>\nabstract_layer_tags: [layer:domain, layer:worker, layer:supabase, layer:frontend]\nredacted_task_objective: Redesign the entire scoring engine, Supabase schema, Worker auth gateway, and React PWA offline queue in one pass to support arbitrary multi-tenant organizations.\nredacted_acceptance_criteria: System is faster and more modular across all layers.\n</packet_data>"
+    }
+  }
+}

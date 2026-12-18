@@ -46,6 +46,68 @@ DEFAULT_EXCLUDED_MODEL_PREFIXES = (
 )
 DEFAULT_ALLOWED_PEER_HIGH = "gemini-4-hydrogen-high"
 DEFAULT_ALLOWED_PEER_LOW = "gemini-4-hydrogen-low"
+ESCALATION_ONLY_PEER_MODELS = ("gemini-4-neon-medium",)
+MATRIX_HEADER_LABELS = (
+    "Input / State Class",
+    "Required Observable Outcome",
+    "Permitted Side Effects",
+    "Rollback / Failure Behavior",
+    "Acceptance Oracle / Test Ref",
+)
+MATRIX_EXPECTED_HEADERS = tuple(h.lower() for h in MATRIX_HEADER_LABELS)
+MATRIX_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+MATRIX_ANGLE_PLACEHOLDER_RE = re.compile(r"<(?:\.\.\.|[^\s<>][^<>\n]*)>")
+MATRIX_TBD_TODO_RE = re.compile(r"\b(?:TBD|TODO)\b", re.IGNORECASE)
+MATRIX_NA_RE = re.compile(r"\bN\s*/\s*A\b", re.IGNORECASE)
+MATRIX_NOT_APPLICABLE_RE = re.compile(r"\bNOT_APPLICABLE\b", re.IGNORECASE)
+MATRIX_NOT_APPLICABLE_COLON_RE = re.compile(r"\s*:")
+_DIRECTIVE_LABEL_WORDS = frozenset(
+    {
+        "touches_persistence",
+        "persistence",
+        "touches_concurrency",
+        "concurrency",
+        "touches_timezone_or_retention",
+        "timezone",
+        "retention",
+        "calendar",
+        "storage",
+        "db",
+        "supabase",
+        "ledger",
+        "async",
+        "lock",
+        "race",
+    }
+)
+_TRAILING_CLAUSE_OPENERS = frozenset("([|")
+_MARKDOWN_WRAPPERS = frozenset("*_`~")
+_LABEL_SEPARATORS = frozenset("-/&,:;")
+MATRIX_RISK_KEYWORDS: dict[str, re.Pattern[str]] = {
+    "touches_persistence": re.compile(
+        r"(?<![A-Za-z0-9])(touches_persistence|persistence|persist(?:ent|ed|s)?|"
+        r"atomic(?:ity)?|rollback|fsync|os\.replace|ledger|storage|supabase|"
+        r"migration|postgres|sql|db|disk|crash|corrupt(?:ion|ed)?|mutation|"
+        r"reservation|counter|write-once|save|flush|serializ(?:e|ation)|"
+        r"finaliz(?:e|ed|ation)|d05)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    "touches_concurrency": re.compile(
+        r"(?<![A-Za-z0-9])(touches_concurrency|concurren(?:cy|t)|"
+        r"lock(?:ed|ing|s)?|race|idempoten(?:cy|t)|worker|gateway|"
+        r"async(?:io)?|thread(?:ing|s)?|reentr(?:ant|ancy)|deadlock|parallel|"
+        r"in-flight|timeout|watchdog|cancel(?:lation|led)?|retry|redo|d07|"
+        r"attempt|queue|swarm|dispatch)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+    "touches_timezone_or_retention": re.compile(
+        r"(?<![A-Za-z0-9])(touches_timezone_or_retention|timezone|tz|iana|"
+        r"calendar|dst|boundary|rollover|cutoff|schedule|recurrence|streak|"
+        r"provisional|period|baseline|retention|cleanup|purge|expir(?:e|y|ation)|"
+        r"24h|72h|ed-01|ed-02|ed-04|ed-05|ed-11|ed-12|ed-13|utc)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+}
 HEX_SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -627,6 +689,309 @@ def _build_readiness_payload(
     }
 
 
+def normalize_model_slug(val: str) -> str:
+    """Normalize model IDs and display names to a canonical lowercase hyphen slug."""
+    return re.sub(r"[\s_()-]+", "-", val.strip().lower()).strip("-")
+
+
+def is_escalation_only_peer_model(
+    model_name: str,
+    escalation_models: tuple[str, ...] = ESCALATION_ONLY_PEER_MODELS,
+) -> bool:
+    """Return True when ``model_name`` matches an escalation-only Peer model."""
+    raw = model_name.strip()
+    if not raw:
+        return False
+    slug = normalize_model_slug(raw)
+    tail = slug.rsplit("/", 1)[-1]
+    for esc in (*ESCALATION_ONLY_PEER_MODELS, *escalation_models):
+        esc_slug = normalize_model_slug(esc)
+        if not esc_slug:
+            continue
+        for candidate in (slug, tail):
+            if (
+                candidate == esc_slug
+                or candidate.startswith(f"{esc_slug}-")
+                or candidate.startswith(f"{esc_slug}:")
+            ):
+                return True
+    return False
+
+
+def load_escalation_only_peer_models(
+    repo_root: Path,
+    policy_path: Path | None = None,
+) -> tuple[tuple[str, ...], str | None]:
+    """Return unconditional + policy-declared escalation-only Peer models."""
+    target = policy_path.resolve() if policy_path is not None else (repo_root / DEFAULT_POLICY_REL)
+    merged: list[str] = list(ESCALATION_ONLY_PEER_MODELS)
+    seen = {normalize_model_slug(m) for m in merged}
+    if not target.is_file():
+        return tuple(merged), None
+    try:
+        data = json.loads(target.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return tuple(merged), f"Invalid model policy JSON ({target}): {exc}"
+    if not isinstance(data, dict):
+        return tuple(merged), "Model policy JSON must be an object."
+
+    raw_list = data.get("escalation_only_peer_models")
+    if raw_list is not None:
+        if not isinstance(raw_list, list) or not all(
+            isinstance(m, str) and m.strip() for m in raw_list
+        ):
+            return (
+                tuple(merged),
+                "Policy 'escalation_only_peer_models' must be a list of non-empty strings.",
+            )
+        for m in raw_list:
+            cleaned = m.strip()
+            slug = normalize_model_slug(cleaned)
+            if slug and slug not in seen:
+                merged.append(cleaned)
+                seen.add(slug)
+
+    roles = data.get("roles")
+    if isinstance(roles, dict):
+        esc_role = roles.get("peer_escalation")
+        if isinstance(esc_role, dict):
+            role_list = esc_role.get("escalation_only_peer_models")
+            if isinstance(role_list, list):
+                for m in role_list:
+                    if isinstance(m, str) and m.strip():
+                        cleaned = m.strip()
+                        slug = normalize_model_slug(cleaned)
+                        if slug and slug not in seen:
+                            merged.append(cleaned)
+                            seen.add(slug)
+    return tuple(merged), None
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith(r"\|"):
+        s = s[:-1]
+    return [re.sub(r"\\\|", "|", cell).strip() for cell in re.split(r"(?<!\\)\|", s)]
+
+
+def _is_md_separator_row(cells: list[str]) -> bool:
+    return len(cells) == 5 and all(bool(MATRIX_SEP_CELL_RE.fullmatch(c.strip())) for c in cells)
+
+
+def _find_placeholder_error(cell: str) -> str | None:
+    cleaned = _strip_backticks(cell).strip()
+    if not cleaned:
+        return "cell is empty"
+    if re.fullmatch(r"[-–—]+", cleaned):
+        return f"cell contains placeholder dash ({cleaned!r})"
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return f"cell contains no alphanumeric content ({cleaned!r})"
+    if MATRIX_ANGLE_PLACEHOLDER_RE.search(cleaned):
+        return f"cell contains unfilled placeholder ({cleaned!r})"
+    if MATRIX_TBD_TODO_RE.search(cleaned) or "???" in cleaned:
+        return f"cell contains TBD/TODO/??? placeholder ({cleaned!r})"
+    if MATRIX_NA_RE.search(cleaned):
+        without_na = MATRIX_NA_RE.sub("", cleaned)
+        remainder = re.sub(r"[-:;,.()\[\]`\"'\s]+", "", without_na)
+        if len(remainder) < 4:
+            return f"cell contains unjustified 'N/A' ({cleaned!r})"
+    return None
+
+
+def _is_placeholder_cell(cell: str) -> bool:
+    return _find_placeholder_error(cell) is not None
+
+
+def _strip_trailing_directive_label(segment: str) -> str:
+    end = len(segment)
+    while end > 0 and (segment[end - 1].isspace() or segment[end - 1] in _TRAILING_CLAUSE_OPENERS):
+        end -= 1
+
+    checkpoint = end
+    while end > 0:
+        cursor = end
+        saw_semicolon = False
+        while cursor > 0:
+            ch = segment[cursor - 1]
+            if ch.isspace() or ch in _MARKDOWN_WRAPPERS or ch in _LABEL_SEPARATORS:
+                if ch == ";":
+                    saw_semicolon = True
+                    cursor -= 1
+                    while cursor > 0 and (segment[cursor - 1].isspace() or segment[cursor - 1] == ";"):
+                        cursor -= 1
+                    break
+                cursor -= 1
+            else:
+                break
+
+        if saw_semicolon:
+            checkpoint = cursor
+            break
+
+        word_end = cursor
+        while cursor > 0 and (segment[cursor - 1].isalnum() or segment[cursor - 1] == "_"):
+            cursor -= 1
+
+        if cursor == word_end:
+            break
+
+        token = segment[cursor:word_end].strip("_").lower()
+        if token not in _DIRECTIVE_LABEL_WORDS:
+            break
+
+        while cursor > 0 and segment[cursor - 1] in _MARKDOWN_WRAPPERS:
+            cursor -= 1
+
+        end = cursor
+        checkpoint = cursor
+
+    return segment[:checkpoint]
+
+
+def _extract_not_applicable_reasons(text: str) -> list[str | None]:
+    matches = list(MATRIX_NOT_APPLICABLE_RE.finditer(text))
+    reasons: list[str | None] = []
+    for idx, match in enumerate(matches):
+        colon_m = MATRIX_NOT_APPLICABLE_COLON_RE.match(text, match.end())
+        if not colon_m:
+            reasons.append(None)
+            continue
+        reason_start = colon_m.end()
+        raw_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        raw_seg = text[reason_start:raw_end]
+        if idx + 1 < len(matches):
+            if re.match(r"^[\s`]*[;|,]", raw_seg):
+                reasons.append("")
+                continue
+            seg = _strip_trailing_directive_label(raw_seg)
+            seg = seg.rstrip(" \t\r\n;,|")
+            reason = _strip_backticks(seg).strip()
+        else:
+            reason = _strip_backticks(raw_seg).strip()
+        reasons.append(reason)
+    return reasons
+
+
+def _is_substantive_na_reason(reason: str | None) -> bool:
+    return (
+        reason is not None
+        and bool(re.search(r"[A-Za-z0-9]", reason))
+        and not _is_placeholder_cell(reason)
+    )
+
+
+def _validate_not_applicable_directives(text: str) -> str | None:
+    for reason in _extract_not_applicable_reasons(text):
+        if not _is_substantive_na_reason(reason):
+            return f"'NOT_APPLICABLE' requires a substantive ': <reason>' ({text!r})"
+    return None
+
+
+def _validate_matrix_cell(cell: str) -> str | None:
+    cleaned = _strip_backticks(cell).strip()
+    placeholder_err = _find_placeholder_error(cleaned)
+    if placeholder_err is not None:
+        return placeholder_err
+    return _validate_not_applicable_directives(cleaned)
+
+
+def _is_valid_not_applicable_text(text: str) -> bool:
+    reasons = _extract_not_applicable_reasons(text)
+    return bool(reasons) and all(_is_substantive_na_reason(reason) for reason in reasons)
+
+
+def _validate_boundary_failure_matrix(
+    matrix_body: str,
+    risk_flags: dict[str, bool],
+) -> list[str]:
+    """Validate 5-column Boundary & Failure Matrix structure, cells, and risk coverage."""
+    errors: list[str] = []
+    lines = matrix_body.splitlines()
+
+    header_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if "|" not in line:
+            continue
+        cells = _split_md_table_row(line)
+        norm_cells = tuple(_normalize_key(c.replace("`", "")) for c in cells)
+        if norm_cells == MATRIX_EXPECTED_HEADERS and idx + 1 < len(lines):
+            sep_cells = _split_md_table_row(lines[idx + 1])
+            if "|" in lines[idx + 1] and _is_md_separator_row(sep_cells):
+                header_idx = idx
+                break
+
+    if header_idx is None:
+        return [
+            "Boundary & Failure Matrix must contain a 5-column Markdown table with headers: "
+            + " | ".join(MATRIX_HEADER_LABELS)
+            + "."
+        ]
+
+    data_rows: list[list[str]] = []
+    col_error_seen = False
+    table_end_idx = header_idx + 2
+    for offset, r_line in enumerate(lines[header_idx + 2 :]):
+        stripped = r_line.strip()
+        if not stripped or "|" not in stripped:
+            break
+        table_end_idx = header_idx + 2 + offset + 1
+        row_cells = _split_md_table_row(stripped)
+        if len(row_cells) != 5:
+            col_error_seen = True
+            errors.append(
+                f"Boundary & Failure Matrix row must have 5 columns (got {len(row_cells)}): "
+                f"{stripped!r}."
+            )
+            continue
+        data_rows.append(row_cells)
+
+    if not data_rows and not col_error_seen:
+        errors.append("Boundary & Failure Matrix must contain at least one data row.")
+        return errors
+
+    for row_num, row_cells in enumerate(data_rows, start=1):
+        for col_label, cell in zip(MATRIX_HEADER_LABELS, row_cells, strict=True):
+            cell_err = _validate_matrix_cell(cell)
+            if cell_err:
+                errors.append(
+                    f"Boundary & Failure Matrix row {row_num} ({col_label}): {cell_err}."
+                )
+
+    for idx, line in enumerate(lines):
+        if header_idx <= idx < table_end_idx:
+            continue
+        if MATRIX_NOT_APPLICABLE_RE.search(line):
+            na_err = _validate_not_applicable_directives(_strip_backticks(line).strip())
+            if na_err:
+                errors.append(f"Boundary & Failure Matrix line {idx + 1}: {na_err}.")
+
+    active_dims = [
+        dim
+        for dim in ("touches_persistence", "touches_concurrency", "touches_timezone_or_retention")
+        if risk_flags.get(dim)
+    ]
+    for dim in active_dims:
+        kw_re = MATRIX_RISK_KEYWORDS[dim]
+        row_covered = any(kw_re.search(" ".join(row)) for row in data_rows)
+        note_covered = any(
+            kw_re.search(line) and _is_valid_not_applicable_text(line)
+            for line in lines
+        )
+        single_dim_na = len(active_dims) == 1 and (
+            any(_is_valid_not_applicable_text(" ".join(row)) for row in data_rows)
+            or any(_is_valid_not_applicable_text(line) for line in lines)
+        )
+        if not (row_covered or note_covered or single_dim_na):
+            errors.append(
+                f"Boundary & Failure Matrix missing row or justified "
+                f"'NOT_APPLICABLE: <reason>' for active risk flag {dim!r}."
+            )
+
+    return errors
+
+
 def _compute_risk_flags(
     *,
     is_bugfix: bool,
@@ -1017,6 +1382,23 @@ def validate_brief(
                 "Timezone/retention packet requires a 'Timezone / Retention Contract' section "
                 "referencing ED-01/ED-02/ED-11/ED-12/IANA/72h/24h."
             )
+
+    if (
+        risk_flags["touches_persistence"]
+        or risk_flags["touches_concurrency"]
+        or risk_flags["touches_timezone_or_retention"]
+    ):
+        matrix_body = _find_section_body(
+            sections,
+            (r"boundary\s*(?:&|and)\s*failure\s+matrix",),
+        )
+        if not matrix_body:
+            replan_errors.append(
+                "High-risk packet (persistence/concurrency/timezone_retention) requires a "
+                "5-column 'Boundary & Failure Matrix' section."
+            )
+        else:
+            replan_errors.extend(_validate_boundary_failure_matrix(matrix_body, risk_flags))
 
     all_flags_false = not any(risk_flags.values())
     raw_candidates = [peer_high_model]

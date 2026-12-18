@@ -17,12 +17,16 @@ Convention across gate CLIs: `0` = passed, `1` = code/test/review finding failur
 | `harness/scripts/codex_room_sync.py` | Setup | Syncs prompt/config overlays into `~/.codex-runtime/houseworks-review-*` & enforces `MOD-001` | `python harness/scripts/codex_room_sync.py` |
 | `harness/scripts/codex_room_review.py` | G4 | Runs 2 isolated read-only review passes (`pass1` correctness/tests, `pass2` security/resilience) | `python harness/scripts/codex_room_review.py --commit HEAD --task-id <id> --dry-run` |
 | `harness/scripts/receipt.py` | G5 | Generates SHA-pinned `receipt.json` & safely deletes disposable `frozen/houseworks` trees (`cleanup_frozen`) | `python harness/scripts/receipt.py generate ...` |
-| `harness/scripts/reviewer_canary.py` | Qual | Runs 4 synthetic HouseWorks canary repositories against candidate AGY reviewer models | `python harness/scripts/reviewer_canary.py --model gemini-4-carbon-high` |
+| `harness/scripts/reviewer_canary.py` | Qual | Runs 4 synthetic HouseWorks canary repositories against candidate AGY reviewer models | `python harness/scripts/reviewer_canary.py --model gemini-4-neon-medium` |
 | `harness/scripts/verify_app.py` | Runtime | Runtime `doctor`, `launch`, `smoke`, and `cleanup` driver | `python harness/scripts/verify_app.py doctor --json` |
+| `harness/scripts/semantic_gate.py` | G0.5b | Optional Phase 1 advisory-only post-launch brief observer (`PostToolUse` on `swarm`) | `python harness/scripts/semantic_gate.py --repo-root . --post-tool-use-hook` |
+| `harness/scripts/semantic_gate_g4.py` | G4.5 | Optional Phase 1 advisory-only G4 finding triage advisor (`PostToolUse` on `run_command`) | `python harness/scripts/semantic_gate_g4.py --repo-root . --post-tool-use-hook` |
+| `harness/scripts/provision_paid_binding.py` | Setup | Interactive-TTY paid-binding & G4.5 grant provisioner (`%LOCALAPPDATA%/houseworks-harness/`) | `python harness/scripts/provision_paid_binding.py --verify-only` |
+| `harness/scripts/semantic_gate_report.py` | Report | Offline/reconciled evaluation report for `G0.5b` (default) and `G4.5` (`--g4`) | `python harness/scripts/semantic_gate_report.py --repo-root . --g4` |
 
 ## 2. Independent Reviewer Routing (`G4` Codex Room)
 
-Configured in [model-policy.json](model-policy.json):
-- **Primary (`roles.independent_reviewer_primary`)**: Antigravity CLI (`agy --mode plan --sandbox`) running **`claude-opus-5-5-high`** (`anthropic_agy` quota pool).
-- **Fallback (`roles.independent_reviewer_fallbacks`)**: Antigravity CLI running **`gemini-4-carbon-high`** (`gemini_agy` quota pool), triggered **only** when `--backend auto` encounters `CONFIRMED_QUOTA_EXHAUSTED` (never on code findings, auth failures, or schema errors).
+Configured in [model-policy.json](model-policy.json) (`v3.0.0`):
+- **Primary (`roles.independent_reviewer_primary`)**: Antigravity CLI (`agy --mode plan --sandbox`) running **`claude-opus-5-5-high`** (`anthropic_agy` quota pool, `parallel_passes: false`).
+- **Fallback (`roles.independent_reviewer_fallbacks`)**: Antigravity CLI running **`gemini-4-neon-medium`** (`gemini_agy` quota pool, sequential `parallel_passes: false`, matching `topstep-chart-app` `v3.0.0`), triggered **only** when `--backend auto` encounters `CONFIRMED_QUOTA_EXHAUSTED` (never on code findings, auth failures, or schema errors). `gemini-4-carbon-high` is retired in `removed_routes`.
 - **Excluded Models (`MOD-001`)**: `gemini-3.8-flash*`, `gemini-4-argon*`, `gemini-pro-orchestrator-argon*`, `gemini-3.7-flash*`, and `gemini-2.5-pro*` are strictly forbidden.

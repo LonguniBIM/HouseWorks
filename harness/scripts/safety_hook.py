@@ -11,9 +11,19 @@ Protects:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
+import math
+import os
 import re
+import subprocess
 import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +36,11 @@ MANDATORY_EXCLUDED_MODEL_PREFIXES = (
     "gemini-2.5-pro",
 )
 DISCONTINUED_SUBAGENT_TIERS = frozenset({"flash", "flash_lite"})
+ESCALATION_ONLY_PEER_MODELS = ("gemini-4-neon-medium",)
+REQUIRED_GRANT_CONSUME_STATE = "ACTIVE_PEER_G1"
+SAFE_GRANT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ESCALATION_GRANT_TOKEN_RE = re.compile(r"\[ESCALATION_GRANT:([^\]]+)\]")
+HOUSEWORKS_PRODUCT_PREFIXES = ("frontend/", "worker/", "packages/", "supabase/")
 
 SPEC_PACKAGE_FILES = frozenset(
     {
@@ -49,6 +64,7 @@ SHELL_WRITE_OP_RE = re.compile(
 )
 ENV_TARGET_RE = re.compile(r"(?<![A-Za-z0-9_])\.env(?:\.[A-Za-z0-9_-]+)?", re.IGNORECASE)
 GIT_COMMIT_HEAD_RE = re.compile(r"^\s*git\b(?:\s+-C\s+\S+)?\s+commit\b", re.IGNORECASE)
+GIT_PUSH_RE = re.compile(r"(?:^|[;&|]\s*)git\b(?:\s+-C\s+\S+)?\s+push\b", re.IGNORECASE)
 SAFE_COMMIT_MSG_RE = re.compile(
     r"(?:^|\s)(?:-m|--message)(?:\s+|=)(?:'[^'\r\n]*'|\"[^\"$`\r\n]*\")"
 )
@@ -172,27 +188,101 @@ def _validate_policy_obj(data: Any) -> str | None:
     return None
 
 
-def _load_disk_policy(base_cwd: Path) -> tuple[tuple[str, ...], str | None]:
+def _matches_escalation_only_peer_model(
+    model: str,
+    escalation_models: tuple[str, ...] = ESCALATION_ONLY_PEER_MODELS,
+) -> bool:
+    raw = model.strip()
+    if not raw:
+        return False
+    slug = _normalize_model_slug(raw)
+    tail = slug.rsplit("/", 1)[-1]
+    for esc in (*ESCALATION_ONLY_PEER_MODELS, *escalation_models):
+        esc_slug = _normalize_model_slug(esc)
+        if not esc_slug:
+            continue
+        for candidate in (slug, tail):
+            if (
+                candidate == esc_slug
+                or candidate.startswith(f"{esc_slug}-")
+                or candidate.startswith(f"{esc_slug}:")
+            ):
+                return True
+    return False
+
+
+def _extract_escalation_models_from_policy_data(data: dict[str, Any]) -> tuple[str, ...]:
+    merged: list[str] = list(ESCALATION_ONLY_PEER_MODELS)
+    seen = {_normalize_model_slug(m) for m in merged}
+    raw_list = data.get("escalation_only_peer_models")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, str) and item.strip():
+                cleaned = item.strip()
+                slug = _normalize_model_slug(cleaned)
+                if slug and slug not in seen:
+                    merged.append(cleaned)
+                    seen.add(slug)
+    roles = data.get("roles")
+    if isinstance(roles, dict):
+        esc_role = roles.get("peer_escalation")
+        if isinstance(esc_role, dict):
+            role_list = esc_role.get("escalation_only_peer_models")
+            if isinstance(role_list, list):
+                for item in role_list:
+                    if isinstance(item, str) and item.strip():
+                        cleaned = item.strip()
+                        slug = _normalize_model_slug(cleaned)
+                        if slug and slug not in seen:
+                            merged.append(cleaned)
+                            seen.add(slug)
+    return tuple(merged)
+
+
+def _extract_enable_escalated_peer(data: dict[str, Any]) -> bool:
+    roles = data.get("roles")
+    if isinstance(roles, dict):
+        esc_role = roles.get("peer_escalation")
+        if isinstance(esc_role, dict):
+            return esc_role.get("enable_escalated_peer") is True
+    return False
+
+
+def _load_disk_policy_state(
+    base_cwd: Path,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool, str | None]:
     candidates = [base_cwd / "harness" / "model-policy.json"]
     repo_policy = REPO_ROOT / "harness" / "model-policy.json"
     if repo_policy not in candidates:
         candidates.append(repo_policy)
     policy_path = next((p for p in candidates if p.is_file()), None)
     if policy_path is None:
-        return MANDATORY_EXCLUDED_MODEL_PREFIXES, None
+        return MANDATORY_EXCLUDED_MODEL_PREFIXES, ESCALATION_ONLY_PEER_MODELS, False, None
 
     try:
         data = json.loads(policy_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return MANDATORY_EXCLUDED_MODEL_PREFIXES, f"Corrupt model-policy.json: {exc}"
+        return (
+            MANDATORY_EXCLUDED_MODEL_PREFIXES,
+            ESCALATION_ONLY_PEER_MODELS,
+            False,
+            f"Corrupt model-policy.json: {exc}",
+        )
 
     err = _validate_policy_obj(data)
     if err:
-        return MANDATORY_EXCLUDED_MODEL_PREFIXES, err
+        return MANDATORY_EXCLUDED_MODEL_PREFIXES, ESCALATION_ONLY_PEER_MODELS, False, err
 
     prefixes = [p.strip() for p in data["excluded_model_prefixes"]]
     merged = tuple(dict.fromkeys([*MANDATORY_EXCLUDED_MODEL_PREFIXES, *prefixes]))
-    return merged, None
+    esc_models = _extract_escalation_models_from_policy_data(data)
+    enable_esc = _extract_enable_escalated_peer(data)
+    return merged, esc_models, enable_esc, None
+
+
+def _load_disk_policy(base_cwd: Path) -> tuple[tuple[str, ...], str | None]:
+    merged, _, _, err = _load_disk_policy_state(base_cwd)
+    return merged, err
 
 
 def _compute_resulting_policy_text(
@@ -355,10 +445,351 @@ def _evaluate_file_tool(
     return _allow()
 
 
+_GRANT_THREAD_LOCKS_GUARD = threading.Lock()
+_GRANT_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_grant_thread_lock(resolved: Path) -> threading.Lock:
+    key = resolved.as_posix().lower()
+    with _GRANT_THREAD_LOCKS_GUARD:
+        lock = _GRANT_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _GRANT_THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _acquire_os_lock(fh: Any, timeout_sec: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring lock after {timeout_sec:.1f}s") from None
+            time.sleep(0.01)
+
+
+def _release_os_lock(fh: Any) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _grant_lock(grant_path: Path) -> Iterator[None]:
+    resolved = grant_path.resolve(strict=False)
+    tlock = _get_grant_thread_lock(resolved)
+    with tlock:
+        lock_path = resolved.parent / f"{resolved.name}.lock"
+        fh = lock_path.open("a+b")
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            _acquire_os_lock(fh)
+            try:
+                yield
+            finally:
+                try:
+                    _release_os_lock(fh)
+                except OSError:
+                    pass
+        finally:
+            fh.close()
+
+
+def _atomic_write_json_unlocked(target_path: Path, data: dict[str, Any]) -> None:
+    resolved = target_path.resolve(strict=False)
+    payload = (json.dumps(data, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    tmp_name = f".{resolved.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path = resolved.parent / tmp_name
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, resolved)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+
+
+def _is_valid_grant_segment(seg: str) -> bool:
+    if not seg or ".." in seg or "/" in seg or "\\" in seg or "\x00" in seg:
+        return False
+    return bool(SAFE_GRANT_SEGMENT_RE.fullmatch(seg))
+
+
+def _is_finite_nonneg(val: Any, *, positive: bool = False) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    fval = float(val)
+    if not math.isfinite(fval):
+        return False
+    return fval > 0.0 if positive else fval >= 0.0
+
+
+def _verify_and_consume_escalation_grant(
+    *,
+    args: dict[str, Any],
+    model_str: str,
+    base_cwd: Path,
+    excluded_prefixes: tuple[str, ...],
+    escalation_models: tuple[str, ...],
+) -> dict[str, str]:
+    brief = args.get("brief")
+    if not isinstance(brief, str) or not brief.strip():
+        return _deny("Peer escalation requires a brief containing [ESCALATION_GRANT:...].")
+
+    matches = ESCALATION_GRANT_TOKEN_RE.findall(brief)
+    if len(matches) != 1:
+        return _deny(
+            "Peer escalation requires exactly one [ESCALATION_GRANT:<root_task_id>:<grant_id>] token."
+        )
+    parts = matches[0].split(":")
+    if len(parts) != 2:
+        return _deny("Malformed [ESCALATION_GRANT:...] token; expected <root_task_id>:<grant_id>.")
+    root_task_id, grant_id = parts
+    if not _is_valid_grant_segment(root_task_id) or not _is_valid_grant_segment(grant_id):
+        return _deny("Invalid root_task_id or grant_id in [ESCALATION_GRANT:...] token.")
+
+    runs_root = base_cwd / "harness" / "runs"
+    root_task_dir = runs_root / root_task_id
+    grants_dir = root_task_dir / "escalation-grants"
+    grant_path = grants_dir / f"{grant_id}.json"
+    lock_path = grants_dir / f"{grant_id}.json.lock"
+    key_path = runs_root / ".escalation-hmac.key"
+    ledger_path = root_task_dir / "ledger.json"
+    ledger_lock_path = ledger_path.with_suffix(".json.lock")
+
+    for p in (
+        runs_root,
+        root_task_dir,
+        grants_dir,
+        grant_path,
+        lock_path,
+        key_path,
+        ledger_path,
+        ledger_lock_path,
+    ):
+        if p.is_symlink():
+            return _deny(f"Refused symlink in escalation grant verification path: {p.name}.")
+
+    try:
+        grant_path.resolve(strict=False).relative_to(grants_dir.resolve(strict=False))
+        ledger_path.resolve(strict=False).relative_to(root_task_dir.resolve(strict=False))
+    except ValueError:
+        return _deny("Escalation grant path escapes root task runs directory.")
+
+    if not key_path.is_file() or not grant_path.is_file() or not ledger_path.is_file():
+        return _deny("Escalation grant, HMAC key, or ledger.json not found.")
+
+    try:
+        with _grant_lock(ledger_path):
+            with _grant_lock(grant_path):
+                if grant_path.is_symlink() or not grant_path.is_file():
+                    return _deny("Escalation grant file missing or unsafe.")
+                if ledger_path.is_symlink() or not ledger_path.is_file():
+                    return _deny("Ledger file missing or unsafe.")
+                try:
+                    grant_data = json.loads(grant_path.read_text(encoding="utf-8"))
+                    key_bytes = key_path.read_bytes().strip()
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    return _deny(f"Failed reading escalation grant or HMAC key: {exc}")
+
+                if not isinstance(grant_data, dict) or not key_bytes:
+                    return _deny("Invalid escalation grant payload or empty HMAC key.")
+                if (
+                    grant_data.get("root_task_id") != root_task_id
+                    or grant_data.get("grant_id") != grant_id
+                ):
+                    return _deny("Escalation grant identity mismatch.")
+
+                actual_hmac = grant_data.get("hmac_sha256")
+                if not isinstance(actual_hmac, str) or not actual_hmac:
+                    return _deny("Escalation grant missing hmac_sha256.")
+                unsigned = {
+                    k: v
+                    for k, v in grant_data.items()
+                    if k not in {"hmac_sha256", "consumed_at_utc"}
+                }
+                try:
+                    expected_hmac = hmac.new(
+                        key_bytes, _canonical_json_bytes(unsigned), hashlib.sha256
+                    ).hexdigest()
+                except (TypeError, ValueError):
+                    return _deny("Escalation grant contains non-canonical JSON values.")
+                if not hmac.compare_digest(expected_hmac, actual_hmac):
+                    return _deny("Escalation grant HMAC verification failed.")
+
+                if "consumed_at_utc" not in grant_data or grant_data["consumed_at_utc"] is not None:
+                    return _deny("Escalation grant has already been consumed or is malformed.")
+
+                exp_raw = grant_data.get("expires_at_utc")
+                if not isinstance(exp_raw, str) or not exp_raw.strip():
+                    return _deny("Escalation grant missing expires_at_utc.")
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.strip())
+                except ValueError:
+                    return _deny("Escalation grant has invalid expires_at_utc timestamp.")
+                if exp_dt.tzinfo is None:
+                    return _deny("Escalation grant expires_at_utc must be timezone-aware.")
+                now_dt = datetime.now(UTC)
+                if now_dt > exp_dt.astimezone(UTC):
+                    return _deny("Escalation grant is expired.")
+
+                req_name = str(args.get("name") or "").strip()
+                grant_worker = grant_data.get("worker_name")
+                if not isinstance(grant_worker, str) or not req_name or grant_worker != req_name:
+                    return _deny("Escalation grant worker_name mismatch.")
+                raw_n = args.get("n")
+                if raw_n is not None and (isinstance(raw_n, bool) or raw_n != 1):
+                    return _deny(
+                        "Escalation grant authorizes only a single worker (n must be 1 or omitted)."
+                    )
+                raw_tasks = args.get("tasks")
+                if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
+                    return _deny("Escalation grant does not authorize sharded tasks spawning.")
+
+                grant_model = grant_data.get("allowed_model")
+                if not isinstance(grant_model, str) or not grant_model.strip():
+                    return _deny("Escalation grant missing allowed_model.")
+                if _normalize_model_slug(grant_model) != _normalize_model_slug(model_str):
+                    return _deny("Escalation grant allowed_model does not match requested model.")
+                if _matches_excluded_model(grant_model, excluded_prefixes):
+                    return _deny("Escalation grant model is excluded by MOD-001.")
+                if not _matches_escalation_only_peer_model(grant_model, escalation_models):
+                    return _deny("Escalation grant model is not in escalation_only_peer_models.")
+
+                ledger_obj: Any = None
+                for attempt in range(3):
+                    try:
+                        ledger_obj = json.loads(ledger_path.read_text(encoding="utf-8"))
+                        break
+                    except PermissionError:
+                        if attempt == 2:
+                            return _deny("Unable to read ledger.json during grant verification.")
+                        time.sleep(0.005)
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        return _deny(f"Invalid ledger.json for escalation grant: {exc}")
+
+                if (
+                    not isinstance(ledger_obj, dict)
+                    or ledger_obj.get("root_task_id") != root_task_id
+                ):
+                    return _deny("Ledger root_task_id mismatch for escalation grant.")
+                grant_task_id = grant_data.get("task_id")
+                ledger_task_id = ledger_obj.get("task_id")
+                if (
+                    not isinstance(grant_task_id, str)
+                    or not grant_task_id.strip()
+                    or grant_task_id != ledger_task_id
+                ):
+                    return _deny("Escalation grant task_id mismatch with ledger.")
+                grant_pkt_ver = grant_data.get("packet_version")
+                ledger_pkt_ver = ledger_obj.get("packet_version")
+                if (
+                    isinstance(grant_pkt_ver, bool)
+                    or not isinstance(grant_pkt_ver, int)
+                    or isinstance(ledger_pkt_ver, bool)
+                    or grant_pkt_ver != ledger_pkt_ver
+                ):
+                    return _deny("Escalation grant packet_version mismatch with ledger.")
+                grant_base_sha = grant_data.get("base_sha")
+                ledger_base_sha = ledger_obj.get("base_sha")
+                if (
+                    not isinstance(grant_base_sha, str)
+                    or not grant_base_sha.strip()
+                    or grant_base_sha != ledger_base_sha
+                ):
+                    return _deny("Escalation grant base_sha mismatch with ledger.")
+                ledger_state = str(ledger_obj.get("state") or "").strip()
+                if ledger_state != REQUIRED_GRANT_CONSUME_STATE:
+                    return _deny(
+                        f"Ledger state {ledger_state!r} does not permit Peer dispatch "
+                        f"(expected {REQUIRED_GRANT_CONSUME_STATE!r})."
+                    )
+
+                res_id = grant_data.get("reservation_id")
+                active_res = ledger_obj.get("active_reservations")
+                if (
+                    not isinstance(res_id, str)
+                    or not res_id.strip()
+                    or not isinstance(active_res, dict)
+                    or res_id not in active_res
+                ):
+                    return _deny("Escalation grant reservation_id is missing from active_reservations.")
+                if not _is_finite_nonneg(active_res[res_id], positive=True):
+                    return _deny("Escalation grant ledger reservation amount is invalid.")
+                grant_reserve = grant_data.get("reserve_usd")
+                if not _is_finite_nonneg(grant_reserve, positive=True):
+                    return _deny("Escalation grant reserve_usd is invalid.")
+                if abs(float(active_res[res_id]) - float(grant_reserve)) > 1e-8:
+                    return _deny(
+                        "Escalation grant reserve_usd does not match ledger active_reservations."
+                    )
+
+                spent = ledger_obj.get("spent_api_equiv_usd")
+                limit = ledger_obj.get("budget_limit_usd")
+                if not _is_finite_nonneg(spent) or not _is_finite_nonneg(limit, positive=True):
+                    return _deny("Ledger budget fields are invalid.")
+                if not all(_is_finite_nonneg(v) for v in active_res.values()):
+                    return _deny("Ledger active_reservations contain invalid amounts.")
+
+                active_reserved = sum(float(v) for v in active_res.values())
+                if round(float(spent) + active_reserved, 8) > round(float(limit), 8):
+                    return _deny("Ledger budget exceeded for escalation grant.")
+
+                updated_grant = dict(grant_data)
+                updated_grant["consumed_at_utc"] = now_dt.isoformat()
+                _atomic_write_json_unlocked(grant_path, updated_grant)
+                return _allow()
+    except (OSError, TimeoutError) as exc:
+        return _deny(f"Escalation grant lock/consume failure: {exc}")
+
+
 def _evaluate_swarm_tool(
     args: dict[str, Any],
     is_peer: bool,
     excluded_prefixes: tuple[str, ...],
+    escalation_models: tuple[str, ...] = ESCALATION_ONLY_PEER_MODELS,
+    *,
+    base_cwd: Path | None = None,
+    enable_escalated_peer: bool = False,
 ) -> dict[str, str]:
     action = str(args.get("action") or "").strip().lower()
     if is_peer and action in {"add", "kill", "model", "title"}:
@@ -368,10 +799,29 @@ def _evaluate_swarm_tool(
     model_str = model.strip() if isinstance(model, str) else ""
     if action == "add" and not model_str:
         return _deny("swarm(action='add') requires an explicit pinned 'model' ID.")
-    if action in {"add", "model"} and model_str and _matches_excluded_model(
-        model_str, excluded_prefixes
-    ):
-        return _deny(f"Model {model_str!r} is excluded by harness/model-policy.json (MOD-001).")
+    if action in {"add", "model"} and model_str:
+        if _matches_excluded_model(model_str, excluded_prefixes):
+            return _deny(
+                f"Model {model_str!r} is excluded by harness/model-policy.json (MOD-001)."
+            )
+        if _matches_escalation_only_peer_model(model_str, escalation_models):
+            if action != "add":
+                return _deny(
+                    f"Peer escalation model {model_str!r} is unconditionally denied for "
+                    f"swarm(action={action!r})."
+                )
+            if enable_escalated_peer is not True:
+                return _deny(
+                    f"Peer escalation model {model_str!r} is disabled in model-policy.json "
+                    "(enable_escalated_peer is not true)."
+                )
+            return _verify_and_consume_escalation_grant(
+                args=args,
+                model_str=model_str,
+                base_cwd=base_cwd or REPO_ROOT,
+                excluded_prefixes=excluded_prefixes,
+                escalation_models=escalation_models,
+            )
     return _allow()
 
 
@@ -404,7 +854,75 @@ def _normalize_shell_paths(cmd: str) -> str:
     return re.sub(r"/(?:\./)+", "/", collapsed).lower()
 
 
-def _evaluate_run_command_tool(args: dict[str, Any], is_peer: bool) -> dict[str, str]:
+def _check_git_push_receipt_gate(base_cwd: Path) -> dict[str, str]:
+    """Require a VERIFIED G4/G5 receipt.json matching HEAD when HEAD modifies product code."""
+    head_proc = subprocess.run(
+        ["git", "-C", str(base_cwd), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head_proc.returncode != 0 or not head_proc.stdout.strip():
+        return _allow()
+    head_sha = head_proc.stdout.strip().lower()
+
+    files_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(base_cwd),
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "HEAD",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if files_proc.returncode != 0:
+        return _allow()
+
+    changed = [
+        ln.strip().replace("\\", "/").lower()
+        for ln in files_proc.stdout.splitlines()
+        if ln.strip()
+    ]
+    touches_product = any(p.startswith(HOUSEWORKS_PRODUCT_PREFIXES) for p in changed)
+    if not touches_product:
+        return _allow()
+
+    runs_dir = base_cwd / "harness" / "runs"
+    if runs_dir.is_dir():
+        for receipt_path in runs_dir.rglob("receipt.json"):
+            try:
+                data = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            verdict = str(data.get("conclusion") or data.get("verdict") or "").strip().upper()
+            cand_sha = str(
+                data.get("candidate_sha") or data.get("revision_sha") or ""
+            ).strip().lower()
+            if verdict == "VERIFIED" and cand_sha == head_sha:
+                return _allow()
+
+    return _deny(
+        f"S-L-P G4/G5 Push Gate: git push denied because HEAD ({head_sha[:12]}) modifies "
+        "product code (frontend/, worker/, packages/, supabase/) without a matching VERIFIED "
+        "harness/runs/**/receipt.json (build_verifier.py + 2-pass codex_room_review.py + receipt.py)."
+    )
+
+
+def _evaluate_run_command_tool(
+    args: dict[str, Any],
+    is_peer: bool,
+    *,
+    base_cwd: Path | None = None,
+) -> dict[str, str]:
     cmd = str(args.get("CommandLine") or args.get("command") or args.get("Command") or "").strip()
     if not cmd:
         return _allow()
@@ -412,6 +930,11 @@ def _evaluate_run_command_tool(args: dict[str, Any], is_peer: bool) -> dict[str,
     scrubbed_cmd = cmd
     if GIT_COMMIT_HEAD_RE.match(cmd):
         scrubbed_cmd = SAFE_COMMIT_MSG_RE.sub(' -m ""', cmd)
+
+    if GIT_PUSH_RE.search(scrubbed_cmd):
+        if is_peer:
+            return _deny("Peer worktrees must never run git push.")
+        return _check_git_push_receipt_gate(base_cwd or REPO_ROOT)
 
     if SHELL_WRITE_OP_RE.search(scrubbed_cmd):
         lowered = _normalize_shell_paths(scrubbed_cmd)
@@ -447,7 +970,9 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
         base_cwd = REPO_ROOT.resolve(strict=False)
     is_peer = _is_peer_worktree(base_cwd.as_posix())
 
-    excluded_prefixes, policy_err = _load_disk_policy(base_cwd)
+    excluded_prefixes, escalation_models, enable_escalated_peer, policy_err = (
+        _load_disk_policy_state(base_cwd)
+    )
     if policy_err:
         return _deny(f"Fail-closed model policy error: {policy_err}")
 
@@ -460,11 +985,18 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
         args = {}
 
     if tool_name == "swarm":
-        return _evaluate_swarm_tool(args, is_peer, excluded_prefixes)
+        return _evaluate_swarm_tool(
+            args,
+            is_peer,
+            excluded_prefixes,
+            escalation_models,
+            base_cwd=base_cwd,
+            enable_escalated_peer=enable_escalated_peer,
+        )
     if tool_name == "invoke_subagent":
         return _evaluate_invoke_subagent_tool(args, is_peer, excluded_prefixes)
     if tool_name == "run_command":
-        return _evaluate_run_command_tool(args, is_peer)
+        return _evaluate_run_command_tool(args, is_peer, base_cwd=base_cwd)
 
     return _evaluate_file_tool(tool_name, args, base_cwd, is_peer)
 

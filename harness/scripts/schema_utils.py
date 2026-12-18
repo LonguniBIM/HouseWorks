@@ -163,6 +163,39 @@ def detach_reparse_or_symlink(path: Path) -> None:
         raise
 
 
+def _win_long_path(path: Path) -> str:
+    """Return Windows extended-length (``\\\\?\\``) path string when helpful for >260-char paths."""
+    raw = str(path)
+    if os.name != "nt":
+        return raw
+    if raw.startswith("\\\\?\\"):
+        return raw
+    try:
+        resolved = str(path.resolve(strict=False))
+    except OSError:
+        resolved = os.path.abspath(raw)
+    if resolved.startswith("\\\\?\\"):
+        return resolved
+    if resolved.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + resolved[2:]
+    return "\\\\?\\" + resolved
+
+
+def _is_unsafe_tar_link(member: tarfile.TarInfo) -> bool:
+    """Return True if a tar symlink/hardlink targets an absolute or upward-traversing path."""
+    if not (member.issym() or member.islnk()):
+        return False
+    link_target = (member.linkname or "").strip()
+    if not link_target:
+        return True
+    if os.path.isabs(link_target) or link_target.startswith(("/", "\\")):
+        return True
+    norm = link_target.replace("\\", "/")
+    if ".." in Path(norm).parts:
+        return True
+    return False
+
+
 def cleanup_readonly_tree(path: Path) -> None:
     """Remove a directory tree, link, or file, detaching symlinks/junctions safely first."""
     if not path.exists() and not is_reparse_or_symlink(path):
@@ -171,16 +204,21 @@ def cleanup_readonly_tree(path: Path) -> None:
         detach_reparse_or_symlink(path)
         return
     if path.is_file():
-        os.chmod(path, stat.S_IWRITE)
-        path.unlink(missing_ok=True)
+        target_str = _win_long_path(path)
+        os.chmod(target_str, stat.S_IWRITE)
+        try:
+            os.unlink(target_str)
+        except FileNotFoundError:
+            pass
         return
 
+    root_str_norm = _win_long_path(path)
     try:
-        os.chmod(path, stat.S_IRWXU)
+        os.chmod(root_str_norm, stat.S_IRWXU)
     except OSError:
         pass
 
-    for root_str, dirs, files in os.walk(path, topdown=True, followlinks=False):
+    for root_str, dirs, files in os.walk(root_str_norm, topdown=True, followlinks=False):
         root_p = Path(root_str)
         kept_dirs: list[str] = []
         for dname in dirs:
@@ -189,7 +227,7 @@ def cleanup_readonly_tree(path: Path) -> None:
                 detach_reparse_or_symlink(entry)
             else:
                 try:
-                    os.chmod(entry, stat.S_IRWXU)
+                    os.chmod(_win_long_path(entry), stat.S_IRWXU)
                 except OSError:
                     pass
                 kept_dirs.append(dname)
@@ -200,7 +238,7 @@ def cleanup_readonly_tree(path: Path) -> None:
                 detach_reparse_or_symlink(entry)
             else:
                 try:
-                    os.chmod(entry, stat.S_IWRITE)
+                    os.chmod(_win_long_path(entry), stat.S_IWRITE)
                 except OSError:
                     pass
 
@@ -209,10 +247,11 @@ def cleanup_readonly_tree(path: Path) -> None:
         if is_reparse_or_symlink(target_p):
             detach_reparse_or_symlink(target_p)
             return
-        os.chmod(target, stat.S_IRWXU if target_p.is_dir() else stat.S_IWRITE)
-        func(target)
+        long_target = _win_long_path(target_p)
+        os.chmod(long_target, stat.S_IRWXU if target_p.is_dir() else stat.S_IWRITE)
+        func(long_target)
 
-    shutil.rmtree(path, onexc=_clear_ro)
+    shutil.rmtree(root_str_norm, onexc=_clear_ro)
 
 
 def compute_tree_sha256(root_dir: Path) -> tuple[str, int]:
@@ -248,6 +287,38 @@ def resolve_git_toplevel(repo_root: Path, *, timeout_sec: float = 60.0) -> Path:
     if top.returncode != 0 or not top.stdout.strip():
         raise ValueError(f"Cannot resolve git repository root from '{resolved}': {top.stderr.strip()}")
     return Path(top.stdout.strip()).resolve()
+
+
+def changed_files_for_commit(root: Path, commit_sha: str | None) -> list[str] | None:
+    """Return normalized repo-relative paths modified by ``commit_sha``, or None if unavailable."""
+    sha = commit_sha.strip() if isinstance(commit_sha, str) else ""
+    if not sha or sha.startswith("-"):
+        return None
+    try:
+        proc = run_managed_cmd(
+            ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha],
+            timeout_sec=60.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [
+        ln.strip().replace("\\", "/")
+        for ln in proc.stdout.splitlines()
+        if ln.strip()
+    ]
+
+
+def needs_full_harness_suite(changed_files: list[str] | None) -> bool:
+    """Return True when the commit touches harness/, .agents/, AGENTS.md, or changed files are unknown."""
+    if changed_files is None:
+        return True
+    for raw_path in changed_files:
+        norm = str(raw_path).strip().replace("\\", "/")
+        if norm.startswith(("harness/", ".agents/")) or norm == "AGENTS.md":
+            return True
+    return False
 
 
 def materialize_frozen_tree(
@@ -286,12 +357,13 @@ def materialize_frozen_tree(
         raise RuntimeError(f"git archive failed for {resolved_sha}: {err_msg}")
 
     with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
-        tf.extractall(dest_dir, filter="data")
+        safe_members = [m for m in tf.getmembers() if not _is_unsafe_tar_link(m)]
+        tf.extractall(dest_dir, members=safe_members, filter="data")
 
     frozen_tree_sha256, file_count = compute_tree_sha256(dest_dir)
     for file_path in dest_dir.rglob("*"):
         if file_path.is_file() and not file_path.is_symlink():
-            os.chmod(file_path, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+            os.chmod(_win_long_path(file_path), stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
 
     resolved_base: str | None = None
     patch_path: Path | None = None

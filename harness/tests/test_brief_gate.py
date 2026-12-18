@@ -56,6 +56,11 @@ def _render_packet(*, base_sha: str, phase: str = "4", model: str = "gemini-4-hy
         "## Timezone / Retention Contract\n"
         "- Derive daily boundaries in household IANA timezone (`ED-01`) with strict `<` cutoff (`ED-02`).\n"
         "- Purge uncommitted upload intents after 24h (`ED-11`) and finalized photos at `finalized_at + 72h` (`ED-12`).\n\n"
+        "## Boundary & Failure Matrix\n"
+        "| Input / State Class | Required Observable Outcome | Permitted Side Effects | Rollback / Failure Behavior | Acceptance Oracle / Test Ref |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| Concurrent attempt start without Before photo | Reject with AttemptError | None | No state mutation on failure | test_attempt_requires_before_photo |\n"
+        "| Household IANA timezone cutoff ED-01 / 72h retention ED-12 | Strict `<` cutoff and purge at finalized_at + 72h | Delete expired photo bytes only | Retry purge idempotently on storage error | test_timezone_and_retention_boundaries |\n\n"
         "## Test Strategy\n"
         "- When starting an attempt without a committed Before photo, if validation fails, test fails at AttemptError assertion.\n\n"
         if include_risk_sections
