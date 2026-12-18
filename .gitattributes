@@ -1,0 +1,3 @@
+# Preserve LF byte-for-byte for SHA-256-pinned harness fixtures and manifests across git archive & Windows checkouts
+harness/tests/fixtures/*.json text eol=lf
+harness/*.json text eol=lf
